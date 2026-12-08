@@ -1,6 +1,6 @@
 # Home Stack
 
-Build an ARM64 openSUSE MicroOS appliance for a Raspberry Pi 5 with an NVMe HAT. JSON selects the initial containers; the default configuration deploys Home Assistant Container, Pi-hole, Immich and OpenCloud. Optional UniFi Network and Mosquitto presets and generic containers are also available. Application data and container storage live on SSD. OS and container updates run unattended, with health checks, application data rollback, and optional problem notifications.
+Build an ARM64 openSUSE MicroOS appliance for a Raspberry Pi 5 with an NVMe HAT. JSON selects the initial containers; the default configuration deploys Home Assistant Container, Pi-hole, Immich and OpenCloud. Optional services include Jellyfin, OpenWISP, Transmission, Mosquitto, generic containers, and a PXE Fleet controller with Pi 2 MQTT thermostat provisioning. The OS, container storage and app state live on NVMe. Bulk data can use a dedicated NVMe partition or a USB mirror. OS and container updates run unattended, with health checks, application data rollback, and optional problem notifications.
 
 **Status: experimental.** A complete image build and the automated tests pass. The supplied September 2026 openSUSE hardware documentation still lists SD-only boot; the stock MicroOS image must not be treated as NVMe-ready. Your working HAOS NVMe installation establishes the hardware/EEPROM path, but uses a different OS boot chain. See [Pi 5 boot support](docs/pi5-boot.md). This repository does not yet supply a hardware-qualified NVMe base image.
 
@@ -56,7 +56,13 @@ Open Immich at `http://<pi-address>:2283/` and complete its normal onboarding. I
 
 Open OpenCloud at `https://<pi-address>:9200/` and accept its locally generated certificate for a direct LAN installation. Sign in as `admin`, using the configured initial password or the private credentials generated on the appliance. Its production image follows the daily update timer, preserving configuration and file data together for rollback. See [OpenCloud first login and configuration](docs/opencloud.md), including reverse proxy settings.
 
-Enable the optional `unifi` preset to manage UniFi devices at `https://<pi-address>:8443/`. Set `settings.backup` to a relative `.unf` file to restore a UniFi Network application backup during first initialization. Its default ports coexist with OpenCloud. See [UniFi configuration and restoration](docs/unifi.md) for the image contract and validation limits.
+Enable the optional `openwisp` preset for OpenWrt device management. Home Stack bundles the published ARM64 images and follows their stable releases automatically. [OpenWISP setup](docs/openwisp.md)
+
+Enable `transmission` with an NVMe or USB bulk pool to run the authenticated Transmission web UI and store downloads on bulk storage. See [Transmission setup](docs/transmission.md).
+
+Enable the optional `jellyfin` preset for Direct Play at `http://<pi-address>:8096/`. Its media library uses read-only mounts from the NVMe bulk partition or USB mirror. See [bulk storage and Jellyfin setup](docs/storage.md) for a 512 GB NVMe layout and USB commissioning.
+
+To serve Raspberry Pi network boot from Home Stack, configure `pxe_fleet`. The builder fetches the latest ARM64 controller from GHCR, with `--pxe-fleet-image` available for a local fallback. The optional thermostat configuration registers the Pi 2, builds its Alpine RAM image through Fleet using a checksum-pinned app bundle, and provisions MQTT credentials for Home Assistant discovery. See [PXE Fleet and thermostat deployment](docs/pxe-fleet.md).
 
 After verifying DNS, configure your router to advertise the Pi as the clients' DNS server. A public secondary DNS server can bypass blocking even while Pi-hole is healthy; it is not guaranteed to be used only during failure.
 
@@ -66,15 +72,18 @@ After verifying DNS, configure your router to advertise the Pi as the clients' D
 
 | Setting | Behaviour |
 | --- | --- |
-| `apps` | Array of deployments; `name` must be unique and `kind` is `pihole`, `homeassistant`, `mosquitto`, `immich`, `opencloud`, `unifi`, or `container` |
+| `apps` | Array of deployments; `name` must be unique and `kind` is `pihole`, `homeassistant`, `mosquitto`, `immich`, `opencloud`, `openwisp`, `transmission`, `jellyfin`, or `container` |
 | `apps[].image` | Fully qualified image reference; use a moving tag for automatic releases or a digest to pin |
 | `apps[].enabled` | Defaults to true; disabled apps are not bundled or deployed |
 | `apps[].auto_update` | Defaults to true; false retains boot/recovery checks but disables automatic image pulls |
 | `apps[].environment` | Additional string environment values; managed preset values cannot be overridden |
 | `apps[].seed` | Initial data directory, optionally with explicitly named private overlays; never reapplied during ordinary updates |
 | `apps[].setup` | Home Assistant version-1 first-install manifest; resumable onboarding/integration/registry initialization |
-| `apps[].settings` | Preset settings: Pi-hole DNS/web options, Mosquitto users, Immich settings, OpenCloud initialization/TLS, or UniFi backup, web port, inform host and guest portal |
+| `apps[].bulk_pool` | Optional `nvme` or `usb` location for managed bulk data for Immich, OpenCloud, Transmission or a generic container |
+| `apps[].settings` | Preset settings, including Jellyfin web port and media paths by pool |
+| `storage` | Optional `nvme_bulk_mib` within `image_size_mib` and `usb_uuid` for the Btrfs USB mirror |
 | `network` | Wired interface (`null` selects Ethernet automatically; explicit names such as `end0` also work), optional static IPv4 address/gateway, independent host DNS |
+| `pxe_fleet` | Optional Fleet desired state and Pi 2 thermostat commissioning settings |
 | `updates` | Container/OS systemd calendars, jitter, health probation, failed-image cooldown |
 | `logging` | RAM-only or no host journal; default severity is `crit` |
 | `notifications.webhook_url` | Optional HTTPS endpoint receiving JSON on faults and recovery; no routine healthy notifications |
@@ -95,7 +104,7 @@ A generic application needs an explicit host-accessible health check and one man
 }
 ```
 
-TCP health uses `{"kind":"tcp","port":8088}`. Generic containers can opt into host networking or privileges. Extra volumes/devices, multiple data mounts and arbitrary health shell commands are intentionally not exposed. For host networking, only the health port is opened by the generic preset; other protocol/firewall requirements need a dedicated preset. Keep all migration-sensitive data in the managed directory. Preset health/mount contracts are fixed; only one enabled instance of each preset is supported. Immich dependency names are reserved to prevent clashes with other apps.
+TCP health uses `{"kind":"tcp","port":8088}`. Generic containers can opt into host networking or privileges. Set `bulk_pool` to add a second managed directory mounted at `/bulk`. For host networking, the generic preset opens the health port. Preset health and mount contracts are fixed, and each preset supports one enabled instance. Immich dependency names are reserved to prevent clashes with other apps.
 
 Adlists seed new Pi-hole data only; subsequent UI changes survive updates. Pi-hole environment settings remain authoritative. Home Assistant keeps configuration, integration state and recorder history on SSD. Its initial YAML limits application logging to warnings; unlike Pi-hole's logs, its own files can persist in its data directory.
 
@@ -111,7 +120,7 @@ Immich updates as a group: server, machine learning, PostgreSQL and Redis-compat
 
 OpenCloud uses one container with embedded identity services. The controller initializes it once, then copies its configuration, identity/storage data and private environment together on updates. Health probation checks the unauthenticated status and OpenID discovery endpoints, including the persisted issuer URL. See [OpenCloud updates and recovery](docs/opencloud.md#updates-and-recovery).
 
-UniFi's image contains its database; both configuration and MongoDB data live in the same managed generation. Initial backup restoration must finish before the generation is accepted. Later updates copy the restored data and completion record, preserving UI changes. See [UniFi restoration](docs/unifi.md).
+OpenWISP's dashboard, API, ingress, workers, database and Redis run as one managed generation. The regular update timer deploys matching versions from the published ARM64 release. [OpenWISP updates](docs/openwisp.md#arm64-builds-and-updates)
 
 These probes test service availability, not every integration or automation. A later rollback can lose changes made since the retained data snapshot. Local rollback copies are not backups against SSD failure; arrange independent backups for Home Assistant, Immich and OpenCloud, including their configuration and databases. An update briefly interrupts the updated service, and an OS reboot interrupts all services. A single Pi cannot provide uninterrupted DNS through reboots.
 

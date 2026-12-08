@@ -4,7 +4,7 @@ import argparse
 import base64
 import fcntl
 import hashlib
-import http.cookiejar
+import http.client
 import json
 import os
 from pathlib import Path
@@ -15,19 +15,26 @@ import ssl
 import struct
 import subprocess
 import time
+import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 import uuid
+import xml.etree.ElementTree as ET
 
 if __package__:
-    from .images import deployment_name, image_references, unifi_ports
+    from .images import (OPENWISP_ROLES, deployment_name, image_references, jellyfin_ports,
+                         openwisp_release_version, transmission_ports)
+    from .storage import Storage, StorageUnavailable, child_path
 else:
-    from images import deployment_name, image_references, unifi_ports
+    from images import (OPENWISP_ROLES, deployment_name, image_references, jellyfin_ports,
+                        openwisp_release_version, transmission_ports)
+    from storage import Storage, StorageUnavailable, child_path
 
 ROOT = Path("/var/lib/home-stack")
 CONFIG = Path("/etc/home-stack/config.json")
 CANARY = "home-stack-health.test"
 CANARY_IP = "192.0.2.1"
+TRANSMISSION_MEDIA_PATH = "/media/transmission"
 
 
 def image_ids(image):
@@ -46,6 +53,16 @@ def command(*args, check=True, timeout=900):
         # Arguments can include paths to secrets, but never secret values.
         raise RuntimeError(f"{args[0]} failed (exit {result.returncode})")
     return result.stdout.strip() if check else result.returncode
+
+
+def mount_args(mounts):
+    return [arg for source, target, mode in mounts for arg in ("--volume", f"{source}:{target}:{mode}")]
+
+
+def mounts_match(info, mounts):
+    return all(any(entry.get("Source") == str(source) and entry.get("Destination") == target
+                   and ("ro" not in mode.split(",") or entry.get("RW") is False)
+                   for entry in info.get("Mounts", [])) for source, target, mode in mounts)
 
 
 def atomic_json(path, value):
@@ -130,8 +147,9 @@ def dns_probe(tcp=False, domain=CANARY):
 
 
 class App:
-    def __init__(self, config, app, root=ROOT):
+    def __init__(self, config, app, root=ROOT, storage=None):
         self.config, self.app = config, app
+        self.storage = storage if storage is not None else Storage(config.get("storage", {}), command)
         self.name = "home-stack-" + app["name"]
         self.root = root / app["name"]
         self.root.mkdir(parents=True, exist_ok=True)
@@ -155,6 +173,58 @@ class App:
             raise ValueError("Generation cannot be a symlink")
         return path
 
+    def storage_pools(self):
+        pool = self.app.get("bulk_pool")
+        return (pool,) if pool else ()
+
+    def check_storage(self):
+        self.bulk_root()
+
+    def bulk_root(self):
+        if pool := self.app.get("bulk_pool"):
+            root = child_path(self.storage.path(pool), Path("apps") / self.app["name"])
+            try:
+                marker = child_path(root, ".home-stack-owner.json")
+                owner = json.loads(marker.read_text()) if marker.exists() else None
+                if owner is not None:
+                    if not isinstance(owner, str) or owner != self.state.get("bulk_owner"):
+                        raise ValueError
+                elif root.exists() and any(root.iterdir()):
+                    raise ValueError
+                elif any(g and g.get("bulk_uuid") == self.storage.identities[pool]
+                         for g in (self.state["active"], self.state["previous"], self.state["pending"])):
+                    raise StorageUnavailable("Managed bulk data is missing from its pool")
+            except (OSError, ValueError):
+                raise StorageUnavailable("Bulk directory belongs to another installation or needs recovery") from None
+            return root
+        return None
+
+    def prepare_bulk_root(self):
+        if (root := self.bulk_root()) and not (marker := root / ".home-stack-owner.json").exists():
+            self.state.setdefault("bulk_owner", uuid.uuid4().hex)
+            self.save()
+            atomic_json(marker, self.state["bulk_owner"])
+
+    def check_placement(self, generation):
+        expected = self.storage.identities.get(self.app.get("bulk_pool"))
+        if generation.get("bulk_uuid") != expected:
+            raise RuntimeError("Migrate the existing generations before starting with a different bulk pool")
+
+    def bulk_data(self, generation):
+        self.check_placement(generation)
+        if root := self.bulk_root():
+            return child_path(root, self.data(generation).name)
+        return None
+
+    def restart_policy(self):
+        return "on-failure" if self.storage_pools() else "always"
+
+    def mount_specs(self, generation):
+        result = [(self.data(generation), self.app["data_path"], "Z")]
+        if bulk := self.bulk_data(generation):
+            result.append((bulk, "/bulk", "Z"))
+        return result
+
     def inspect(self, name=None):
         try:
             return json.loads(command("podman", "container", "inspect", name or self.name, timeout=30))[0]
@@ -163,8 +233,9 @@ class App:
 
     def matches(self, generation):
         info = self.inspect()
+        mounts = self.mount_specs(generation)
         return bool(info and info["State"]["Running"] and info["Image"] == generation["image"]
-                    and any(m.get("Source") == str(self.data(generation)) and m.get("Destination") == self.app["data_path"] for m in info.get("Mounts", [])))
+                    and mounts_match(info, mounts))
 
     def stop(self):
         if self.inspect():
@@ -174,16 +245,17 @@ class App:
         command("podman", "rm", "--force", "--ignore", self.name, timeout=90)
 
     def start(self, generation):
-        directory = self.data(generation)
-        if not directory.is_dir():
+        mounts = self.mount_specs(generation)
+        if not all(source.is_dir() for source, _, _ in mounts):
             raise RuntimeError("Generation data missing; refusing an empty replacement")
         command("podman", "rm", "--force", "--ignore", self.name, timeout=90)
         a = self.app
-        args = ["--network", a["network"], "--volume", f"{directory}:{a['data_path']}:Z",
-                "--env-file", str(CONFIG.parent / (a["name"] + ".env"))]
+        args = ["--network", a["network"], "--env-file", str(CONFIG.parent / (a["name"] + ".env")),
+                *mount_args(mounts)]
         if a["privileged"]:
             args.append("--privileged")
         ports = a["ports"]
+        image_args = []
         if a["kind"] == "pihole":
             ports = ["53:53/udp", "53:53/tcp", f"{a['settings']['web_port']}:80/tcp"]
             for path, options in (("/var/log", "size=16m,mode=0755"), ("/run", "size=16m,mode=0755"),
@@ -194,17 +266,22 @@ class App:
         elif a["kind"] == "homeassistant":
             # Host D-Bus must not be relabelled; the upstream container requires host privileges.
             args.extend(("--volume", "/run/dbus:/run/dbus:ro"))
-        elif a["kind"] == "unifi":
-            ports = unifi_ports(a)
-            args.extend(("--init", "--image-volume=ignore", "--tmpfs", "/unifi/run:rw,nosuid,nodev,mode=1777"))
+        elif a["kind"] == "transmission":
+            ports = transmission_ports(a)
+            args.append("--security-opt=no-new-privileges")
+            image_args = ["--download-dir", "/downloads/complete"]
+        elif a["kind"] == "jellyfin":
+            ports = jellyfin_ports(a)
+            args.extend(("--image-volume=ignore", "--security-opt=no-new-privileges",
+                         "--env", "JELLYFIN_FFMPEG=/home-stack-ffmpeg/ffmpeg"))
         for port in ports:
             args.extend(("--publish", port))
         # Detached conmon must survive the controller oneshot's service cgroup.
         command("systemd-run", "--scope", "--quiet", "--collect", "--slice=machine.slice",
                 "--unit=" + self.name + "-" + uuid.uuid4().hex,
                 "podman", "run", "--detach", "--name", self.name, "--pull=never",
-                "--restart=always", "--log-driver=none", "--health-cmd=none",
-                *args, generation["image"], timeout=180)
+                "--restart=" + self.restart_policy(), "--log-driver=none", "--health-cmd=none",
+                *args, generation["image"], *image_args, timeout=180)
 
     def healthy(self):
         try:
@@ -221,6 +298,8 @@ class App:
                     return True
             elif kind == "homeassistant":
                 url = "http://127.0.0.1:8123/"
+            elif kind == "jellyfin":
+                url = f"http://127.0.0.1:{self.app['settings']['web_port']}/health"
             elif self.app["health"]["kind"] == "tcp":
                 with socket.create_connection(("127.0.0.1", self.app["health"]["port"]), timeout=5):
                     return True
@@ -228,7 +307,8 @@ class App:
                 url = self.app["health"]["url"]
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with opener.open(url, timeout=5) as response:
-                return response.status == 200
+                # Jellyfin also returns HTTP 200 while running startup migrations.
+                return response.status == 200 and (kind != "jellyfin" or response.read(32).strip() == b"Healthy")
         except (OSError, ValueError, RuntimeError, struct.error, subprocess.TimeoutExpired):
             return False
 
@@ -236,6 +316,7 @@ class App:
         deadline = time.monotonic() + self.config["updates"]["health_timeout_seconds"]
         successes = 0
         while time.monotonic() < deadline:
+            self.check_storage()
             successes = successes + 1 if self.healthy() else 0
             if successes >= self.config["updates"]["health_successes"]:
                 return True
@@ -249,7 +330,7 @@ class App:
         return self.image(references["server"])
 
     def pull_images(self):
-        for reference in image_references(self.app).values():
+        for reference in dict.fromkeys(image_references(self.app).values()):
             command("podman", "pull", reference)
 
     def seed(self, directory, image=None):
@@ -322,7 +403,8 @@ class App:
         pending = self.state["pending"]
         if not pending:
             return
-        self.state["failed"][image_key(pending["image"])] = time.time()
+        if not pending.get("storage_interrupted"):
+            self.state["failed"][image_key(pending["image"])] = time.time()
         self.save()
         if self.state["active"]:
             self.start(self.state["active"])
@@ -338,14 +420,23 @@ class App:
     def deploy(self, image):
         old = self.state["active"]
         candidate = {"image": image, "data": "gen-" + uuid.uuid4().hex}
+        if pool := self.app.get("bulk_pool"):
+            candidate["bulk_uuid"] = self.storage.identities[pool]
+        if old:
+            self.check_placement(old)
+        self.prepare_bulk_root()
         self.state["images"] = sorted(set(self.state["images"]) | image_ids(image))
         self.save()
         try:
             self.stop()
             if old:
                 command("cp", "--archive", "--reflink=auto", str(self.data(old)), str(self.data(candidate)))
+                if bulk := self.bulk_data(candidate):
+                    command("cp", "--archive", "--reflink=auto", str(self.bulk_data(old)), str(bulk))
             else:
                 self.data(candidate).mkdir(mode=0o700)
+                if bulk := self.bulk_data(candidate):
+                    bulk.mkdir(parents=True, mode=0o700)
                 self.seed(self.data(candidate), image)
             os.sync()
             self.state["pending"] = candidate
@@ -355,6 +446,11 @@ class App:
                 raise RuntimeError("Candidate failed health probation; restored previous image and data")
             self.state.update(active=candidate, previous=old, pending=None)
             self.save()
+        except StorageUnavailable:
+            if self.state["pending"]:
+                self.state["pending"]["storage_interrupted"] = True
+                self.save()
+            raise
         except Exception:
             if self.state["pending"]:
                 self.rollback_pending()
@@ -392,6 +488,10 @@ class App:
             command("podman", "untag", "localhost/home-stack-" + deployment_name(self.app, component) + ":build", check=False)
 
     def reconcile(self):
+        self.check_storage()
+        for generation in (self.state["active"], self.state["previous"], self.state["pending"]):
+            if generation:
+                self.check_placement(generation)
         if self.state["pending"]:
             self.rollback_pending()
             # Surface the interruption even if the old generation recovered.
@@ -441,6 +541,11 @@ class App:
         for path in self.root.glob("gen-*"):
             if path not in paths and path.is_dir() and not path.is_symlink():
                 shutil.rmtree(path)
+        if root := self.bulk_root():
+            names = {g["data"] for g in retained}
+            for path in root.glob("gen-*"):
+                if path.name not in names and path.is_dir() and not path.is_symlink():
+                    shutil.rmtree(path)
         tracked = set(self.state["images"]) | {key for key in self.state["failed"] if not key.startswith("group:")}
         for image in tracked - protected:
             if command("podman", "image", "exists", image, check=False, timeout=30) == 0:
@@ -451,106 +556,136 @@ class App:
         self.save()
 
 
-class UnifiApp(App):
-    """The bundled controller owns MongoDB and restores only fresh generations."""
+class TransmissionApp(App):
+    def mount_specs(self, generation):
+        return [(self.data(generation), "/config", "Z"),
+                (self.bulk_data(generation), "/downloads", "z")]
+
     def seed(self, directory, image=None):
-        # The upstream entrypoint drops privileges after creating/chowning its
-        # subdirectories. The enclosing application directory remains private.
-        directory.chmod(0o755)
-        if self.app["settings"]["backup"] is not None:
-            atomic_json(directory / ".home-stack-restore.json", {"status": "pending"})
-
-    def opener(self):
-        # The controller generates its own certificate. This exception is used
-        # only for the fixed loopback endpoint, never for an input URL.
-        context = ssl.create_default_context()
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-        class NoRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, *args, **kwargs):
-                return None
-        return urllib.request.build_opener(
-            urllib.request.ProxyHandler({}), NoRedirect(),
-            urllib.request.HTTPSHandler(context=context),
-            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
-
-    def request(self, opener, path, data=None, content_type="application/json"):
-        request = urllib.request.Request(
-            f"https://127.0.0.1:{self.app['settings']['web_port']}" + path,
-            data=data, headers={"Content-Type": content_type, "Accept": "application/json",
-                                "X-Requested-With": "XMLHttpRequest"})
-        with opener.open(request, timeout=30) as response:
-            result = json.load(response)
-            if response.status != 200 or not isinstance(result, dict) or result.get("meta", {}).get("rc") != "ok":
-                raise RuntimeError("UniFi initialization API rejected the request")
-            return result
+        bulk = self.bulk_root() / directory.name
+        for name in ("complete", "incomplete"):
+            (bulk / name).mkdir(mode=0o700)
+        settings = self.app["settings"]
+        credentials = self.root / "initial-admin.json"
+        if credentials.exists():
+            login = json.loads(credentials.read_text())
+        else:
+            login = {"username": settings["rpc_username"],
+                     "password": settings["rpc_password"] or secrets.token_urlsafe(32)}
+            atomic_json(credentials, login)
+        atomic_json(directory / "settings.json", {
+            "rpc-authentication-required": True,
+            "rpc-username": login["username"],
+            "rpc-password": login["password"],
+            "rpc-whitelist-enabled": False,
+            "download-dir": "/downloads/complete",
+            "incomplete-dir": "/downloads/incomplete",
+            "incomplete-dir-enabled": True,
+            "port-forwarding-enabled": False,
+        })
+        for path in (directory, directory / "settings.json", bulk, bulk / "complete", bulk / "incomplete"):
+            os.chown(path, 1000, 1000)
 
     def healthy(self):
+        info = self.inspect()
+        if not info or not info["State"]["Running"]:
+            return False
+        url = f"http://127.0.0.1:{self.app['settings']['web_port']}/transmission/rpc"
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            info = self.inspect()
-            return bool(info and info["State"]["Running"] and
-                        self.request(self.opener(), "/status")["meta"].get("up") is True)
-        except (OSError, ValueError, RuntimeError, AttributeError, subprocess.TimeoutExpired):
+            with opener.open(url, timeout=5):
+                return False
+        except urllib.error.HTTPError as error:
+            with error:
+                return error.code == 401 and error.headers.get("WWW-Authenticate", "").startswith("Basic ")
+        except (OSError, ValueError):
             return False
 
-    def admin_count(self):
-        # A fresh controller must have no administrator; refuse to overwrite a
-        # configured database even if its restore marker has been damaged.
-        value = command("podman", "exec", self.name, "mongo", "--quiet", "--port", "27117",
-                        "ace", "--eval", "db.admin.count()", timeout=30)
-        if not value.isdecimal():
-            raise RuntimeError("Cannot verify UniFi database initialization state")
-        return int(value)
+
+class JellyfinApp(App):
+    def storage_pools(self):
+        pools = [pool for pool, folder in self.app["settings"]["media"].items() if folder is not None]
+        if source := self.transmission_source():
+            pools.append(source["bulk_pool"])
+        return tuple(dict.fromkeys(pools))
+
+    def transmission_source(self):
+        if name := self.app["settings"].get("transmission"):
+            return next(app for app in self.config["apps"] if app["name"] == name)
+        return None
+
+    def media_paths(self):
+        return {pool: child_path(self.storage.path(pool), folder)
+                for pool, folder in self.app["settings"]["media"].items() if folder is not None}
+
+    def transmission_downloads(self):
+        if source := self.transmission_source():
+            transmission = TransmissionApp(self.config, source, self.root.parent, self.storage)
+            if not (active := transmission.state["active"]):
+                raise StorageUnavailable("Jellyfin is waiting for Transmission's first download generation")
+            downloads = child_path(transmission.bulk_data(active), "complete")
+            if not downloads.is_dir():
+                raise StorageUnavailable("Transmission's completed downloads directory is unavailable")
+            return downloads
+        return None
+
+    def check_storage(self):
+        paths = self.media_paths()
+        if (self.state["active"] or self.state["pending"]) and not all(path.is_dir() for path in paths.values()):
+            raise StorageUnavailable("A Jellyfin media directory is unavailable")
+        self.transmission_downloads()
+
+    def seed(self, directory, image=None):
+        super().seed(directory, image)
+        for path in self.media_paths().values():
+            path.mkdir(parents=True, exist_ok=True, mode=0o755)
+
+    def wait_healthy(self):
+        if not super().wait_healthy():
+            return False
+        pending = self.state["pending"]
+        if self.state["active"] or not pending or not self.transmission_source():
+            return True
+        library = self.data(pending) / "root" / "default" / "Transmission Downloads"
+        if library.exists():
+            return True  # An explicit seed takes precedence.
+        # Jellyfin must initialize its database before seeing any libraries.
+        # Stop it before writing the same virtual folder and shortcut as the UI.
+        self.stop()
+        library.mkdir(parents=True)
+        (library / "transmission.mblink").write_text(TRANSMISSION_MEDIA_PATH, encoding="utf-8")
+        options = ET.Element("LibraryOptions")
+        ET.SubElement(options, "EnableRealtimeMonitor").text = "true"
+        ET.SubElement(options, "SaveSubtitlesWithMedia").text = "false"
+        location = ET.SubElement(ET.SubElement(options, "PathInfos"), "MediaPathInfo")
+        ET.SubElement(location, "Path").text = TRANSMISSION_MEDIA_PATH
+        ET.ElementTree(options).write(library / "options.xml", encoding="utf-8", xml_declaration=True)
+        os.sync()
+        self.start(pending)
+        return super().wait_healthy()
+
+    def mount_specs(self, generation):
+        mounts = [*super().mount_specs(generation),
+                  (self.root / "cache", "/cache", "Z"),
+                  (CONFIG.parent / "jellyfin", "/home-stack-ffmpeg", "ro,Z"),
+                  *((path, "/media/" + pool, "ro,z") for pool, path in self.media_paths().items())]
+        if downloads := self.transmission_downloads():
+            mounts.append((downloads, TRANSMISSION_MEDIA_PATH, "ro,z"))
+        return mounts
+
+    def matches(self, generation):
+        info = self.inspect()
+        if not (info and info["State"]["Running"] and info["Image"] == generation["image"]):
+            return False
+        if not self.app["settings"].get("transmission") and any(
+            mount.get("Destination") == TRANSMISSION_MEDIA_PATH for mount in info.get("Mounts", [])
+        ):
+            return False
+        return mounts_match(info, self.mount_specs(generation))
 
     def start(self, generation):
+        child_path(self.root, "cache").mkdir(exist_ok=True, mode=0o700)
         super().start(generation)
-        marker = self.data(generation) / ".home-stack-restore.json"
-        if not marker.exists():
-            return
-        status = json.loads(marker.read_text()).get("status")
-        if status == "complete":
-            return
-        if status != "pending":
-            raise RuntimeError("UniFi restore was interrupted; refusing to replay it against this database")
-        try:
-            if not self.wait_healthy():
-                raise RuntimeError("UniFi did not become ready for initial backup restoration")
-            if self.admin_count() != 0:
-                raise RuntimeError("UniFi backup restoration requires a fresh, unconfigured database")
-            started = self.inspect()["State"]["StartedAt"]
-            backup = self.app["settings"]["backup"]
-            if backup is None:
-                raise RuntimeError("UniFi initial backup is missing")
-            data = base64.b64decode(backup["content"], validate=True)
-            boundary = "home-stack-" + uuid.uuid4().hex
-            body = (f'--{boundary}\r\nContent-Disposition: form-data; name="backupFile"; '
-                    'filename="restore.unf"\r\nContent-Type: application/octet-stream\r\n\r\n').encode()
-            body += data + f"\r\n--{boundary}--\r\n".encode()
-            opener = self.opener()
-            uploaded = self.request(opener, "/api/cmd/backup", body, "multipart/form-data; boundary=" + boundary)
-            details = uploaded.get("data")
-            if isinstance(details, list) and len(details) == 1:
-                details = details[0]
-            backup_id = details.get("backup_id") if isinstance(details, dict) else None
-            if not isinstance(backup_id, str) or not backup_id:
-                raise RuntimeError("UniFi did not accept the initial backup")
-            # Journal before issuing the non-idempotent restore command. The
-            # deployment journal discards an interrupted initial generation.
-            atomic_json(marker, {"status": "submitted"})
-            self.request(opener, "/api/cmd/system", json.dumps({"cmd": "restore", "backup": backup_id}).encode())
-            deadline = time.monotonic() + self.config["updates"]["health_timeout_seconds"]
-            while time.monotonic() < deadline:
-                info = self.inspect()
-                if (info and info["State"]["Running"] and info["State"]["StartedAt"] != started
-                        and self.healthy() and self.admin_count() > 0):
-                    atomic_json(marker, {"status": "complete"})
-                    return
-                time.sleep(5)
-            raise RuntimeError("UniFi backup restoration did not restart into a configured, healthy controller")
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            # HTTP/API bodies can contain private backup metadata. Do not
-            # propagate them into durable status or webhook notifications.
-            raise RuntimeError("UniFi backup restoration failed; check backup compatibility and controller version") from None
 
 
 class GroupApp(App):
@@ -576,12 +711,157 @@ class GroupApp(App):
     def matches(self, generation):
         for component in self.components:
             info = self.inspect(self.component_name(component))
-            folder, target = self.mounts[component]
+            _, target = self.mounts[component]
             if not (info and info["State"]["Running"] and info["Image"] == generation["image"][component]
-                    and any(m.get("Source") == str(self.data(generation) / folder) and m.get("Destination") == target
+                    and any(m.get("Source") == str(self.component_data(generation, component)) and m.get("Destination") == target
                             for m in info.get("Mounts", []))):
                 return False
         return True
+
+
+class OpenWispApp(GroupApp):
+    """Run OpenWISP's dashboard, API, ingress and workers as one generation."""
+    components = ("server", "websocket", "api", "celery", "celerybeat", "dashboard", "redis", "database")
+
+    def resolve_images(self, references):
+        images = super().resolve_images(references)
+        versions = []
+        for image in dict.fromkeys(images[role] for role in OPENWISP_ROLES):
+            info = json.loads(command("podman", "image", "inspect", image, timeout=30))[0]
+            labels = (info.get("Config") or {}).get("Labels") or {}
+            versions.append(labels.get("org.opencontainers.image.version"))
+        openwisp_release_version(versions)
+        return images
+
+    @property
+    def hosts(self):
+        domain = self.app["settings"]["domain"]
+        return domain, f"api.{domain}"
+
+    def seed(self, directory, image=None):
+        for folder in ("postgres", "redis", "certs", "static", "media", "private", "ssh", "schedule"):
+            path = directory / folder
+            path.mkdir(mode=0o700)
+            if folder in ("static", "media", "private", "ssh", "schedule"):
+                os.chown(path, 1001, 0)
+            if folder in ("static", "media", "private"):
+                # The ingress worker has a different UID from Django.
+                path.chmod(0o755)
+        settings = self.app["settings"]
+        dashboard, api = self.hosts
+        password = secrets.token_urlsafe(32)
+        for host in self.hosts:
+            target = directory / "certs" / "live" / host
+            target.mkdir(parents=True)
+            command("openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "3650",
+                    "-subj", f"/CN={host}", "-addext", f"subjectAltName=DNS:{host}",
+                    "-keyout", str(target / "privkey.pem"), "-out", str(target / "fullchain.pem"), timeout=60)
+        credentials = self.root / "initial-admin.json"
+        if credentials.exists():
+            login = json.loads(credentials.read_text())
+        else:
+            login = {"username": "admin", "password": settings["admin_password"] or secrets.token_urlsafe(32)}
+            atomic_json(credentials, login)
+        for name, values in {
+            "database.env": {"POSTGRES_DB": "openwisp_db", "POSTGRES_USER": "openwisp", "POSTGRES_PASSWORD": password},
+            "admin.env": {"HOME_STACK_OPENWISP_ADMIN_PASSWORD": login["password"]},
+            "openwisp.env": {
+                "DASHBOARD_DOMAIN": dashboard, "API_DOMAIN": api, "DJANGO_ALLOWED_HOSTS": f"{dashboard},{api}",
+                "HOME_STACK_OPENWISP_COOKIE_DOMAIN": "." + settings["domain"],
+                "NGINX_SSL_PORT": str(settings["web_port"]), "SSL_CERT_MODE": "SelfSigned",
+                "TZ": self.config["timezone"],
+                "UWSGI_PROCESSES": "1", "UWSGI_THREADS": "2", "UWSGI_LISTEN": "100",
+                "DJANGO_SECRET_KEY": secrets.token_urlsafe(48), "DB_USER": "openwisp", "DB_PASS": password,
+                "VPN_DOMAIN": "", "OPENWISP_GEOCODING_CHECK": "False", "USE_OPENWISP_RADIUS": "False",
+                "USE_OPENWISP_MONITORING": "False", "USE_OPENWISP_TOPOLOGY": "False",
+                "USE_OPENWISP_FIRMWARE": "False", "USE_OPENWISP_CELERY_NETWORK": "True",
+                "USE_OPENWISP_CELERY_MONITORING": "False", "USE_OPENWISP_CELERY_FIRMWARE": "False",
+                "EMAIL_BACKEND": "django.core.mail.backends.dummy.EmailBackend",
+            },
+        }.items():
+            target = directory / name
+            target.touch(mode=0o600)
+            target.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
+
+    def component_mounts(self, directory, component):
+        if component == "server":
+            return [(directory / "certs", "/etc/letsencrypt", "Z"),
+                    (directory / "static", "/opt/openwisp/public/static", "ro,z"),
+                    (directory / "media", "/opt/openwisp/public/media", "ro,z"),
+                    (directory / "private", "/opt/openwisp/public/private", "ro,z")]
+        if component == "database":
+            return [(directory / "postgres", "/var/lib/postgresql/data", "Z")]
+        if component == "redis":
+            return [(directory / "redis", "/data", "Z")]
+        mounts = [(directory / folder, f"/opt/openwisp/{folder}", "z")
+                  for folder in ("static", "media", "private")]
+        if component in ("dashboard", "celery"):
+            mounts.append((directory / "ssh", "/home/openwisp/.ssh", "z"))
+        if component == "celerybeat":
+            mounts.append((directory / "schedule", "/opt/openwisp/schedule", "Z"))
+        return mounts
+
+    def matches(self, generation):
+        for component in self.components:
+            info = self.inspect(self.component_name(component))
+            if not (info and info["State"]["Running"] and info["Image"] == generation["image"][component]
+                    and mounts_match(info, self.component_mounts(self.data(generation), component))):
+                return False
+        return True
+
+    def start(self, generation):
+        directory = self.data(generation)
+        if not all((directory / name).is_file() for name in ("database.env", "openwisp.env", "admin.env")) or not all(
+            source.is_dir() for component in self.components for source, _, _ in self.component_mounts(directory, component)
+        ):
+            raise RuntimeError("OpenWISP generation data is missing")
+        self.stop()
+        self.remove()
+        network = self.name + "-network"
+        command("podman", "network", "create", "--ignore", network)
+        for component in reversed(self.components):
+            args = ["--network", network, "--network-alias", "postgres" if component == "database" else component,
+                    *mount_args(self.component_mounts(directory, component))]
+            tail = []
+            if component == "database":
+                args.extend(("--env-file", str(directory / "database.env"), "--shm-size=128m"))
+            elif component == "redis":
+                tail = ["redis-server", "--appendonly", "yes"]
+            elif component == "server":
+                dashboard, api = self.hosts
+                args.extend(("--publish", f"{self.app['settings']['web_port']}:443/tcp",
+                             "--network-alias", "dashboard.internal", "--network-alias", "api.internal",
+                             "--env", f"DASHBOARD_DOMAIN={dashboard}", "--env", f"API_DOMAIN={api}",
+                             "--env", "SSL_CERT_MODE=SelfSigned"))
+            else:
+                args.extend(("--env-file", str(directory / "openwisp.env")))
+                if component == "dashboard":
+                    args.extend(("--env-file", str(directory / "admin.env")))
+                if component in ("celery", "celerybeat"):
+                    args.extend(("--env", f"MODULE_NAME={component}"))
+            name = self.component_name(component)
+            command("systemd-run", "--scope", "--quiet", "--collect", "--slice=machine.slice",
+                    "--unit=" + name + "-" + uuid.uuid4().hex,
+                    "podman", "run", "--detach", "--name", name, "--pull=never",
+                    "--restart=always", "--log-driver=none", "--health-cmd=none",
+                    *args, generation["image"][component], *tail, timeout=180)
+
+    def healthy(self):
+        if not all((self.inspect(self.component_name(component)) or {}).get("State", {}).get("Running")
+                   for component in self.components):
+            return False
+        try:
+            command("podman", "exec", self.component_name("api"), "python", "services.py",
+                    "uwsgi_status", "127.0.0.1:8001", timeout=10)
+            connection = http.client.HTTPSConnection(
+                "127.0.0.1", self.app["settings"]["web_port"], timeout=5, context=ssl._create_unverified_context())
+            try:
+                connection.request("GET", "/admin/login/", headers={"Host": self.hosts[0]})
+                return connection.getresponse().status == 200
+            finally:
+                connection.close()
+        except (OSError, RuntimeError, http.client.HTTPException, subprocess.TimeoutExpired):
+            return False
 
 
 class ImmichApp(GroupApp):
@@ -590,8 +870,16 @@ class ImmichApp(GroupApp):
     mounts = {"server": ("media", "/data"), "machine-learning": ("model-cache", "/cache"),
               "redis": ("redis", "/data"), "database": ("postgres", "/var/lib/postgresql/data")}
 
+    def component_data(self, generation, component):
+        if component == "server" and (bulk := self.bulk_data(generation)):
+            return bulk
+        return self.data(generation) / self.mounts[component][0]
+
     def seed(self, directory, image=None):
-        for folder in ("media", "model-cache", "redis", "postgres", "config"):
+        folders = ["model-cache", "redis", "postgres", "config"]
+        if not self.app.get("bulk_pool"):
+            folders.append("media")
+        for folder in folders:
             (directory / folder).mkdir(mode=0o700)
         super().seed(directory / "config", image)
         # Generated on the appliance, retained with the DB across every copy.
@@ -607,7 +895,7 @@ class ImmichApp(GroupApp):
 
     def start(self, generation):
         directory = self.data(generation)
-        required = [directory / folder for folder, _ in self.mounts.values()]
+        required = [self.component_data(generation, component) for component in self.mounts]
         if not all(path.is_dir() for path in [*required, directory / "config"]) or not all(
             (directory / name).is_file() for name in ("server.env", "database.env")
         ):
@@ -617,9 +905,9 @@ class ImmichApp(GroupApp):
         network = self.name + "-network"
         command("podman", "network", "create", "--ignore", network)
         for component in reversed(self.components):
-            folder, target = self.mounts[component]
+            _, target = self.mounts[component]
             args = ["--network", network, "--network-alias", "immich-machine-learning" if component == "machine-learning" else component,
-                    "--volume", f"{directory / folder}:{target}:Z"]
+                    "--volume", f"{self.component_data(generation, component)}:{target}:Z"]
             tail = []
             if component == "server":
                 args.extend(("--publish", f"{self.app['settings']['web_port']}:2283/tcp",
@@ -637,7 +925,7 @@ class ImmichApp(GroupApp):
             command("systemd-run", "--scope", "--quiet", "--collect", "--slice=machine.slice",
                     "--unit=" + name + "-" + uuid.uuid4().hex,
                     "podman", "run", "--detach", "--name", name, "--pull=never",
-                    "--restart=always", "--log-driver=none", "--health-cmd=none",
+                    "--restart=" + self.restart_policy(), "--log-driver=none", "--health-cmd=none",
                     *args, generation["image"][component], *tail, timeout=180)
 
     def healthy(self):
@@ -679,18 +967,25 @@ class OpenCloudApp(App):
         port = self.app["settings"]["web_port"]
         return "https://" + host + ("" if port == 443 else ":" + str(port))
 
-    def mount_args(self, directory):
-        args = []
-        for folder, target in self.mounts.items():
-            args.extend(("--volume", f"{directory / folder}:{target}:Z"))
-        return args
+    def opencloud_mounts(self, directory, bulk):
+        mounts = [(directory / folder, target, "Z") for folder, target in self.mounts.items()]
+        if bulk:
+            mounts.append((bulk, "/var/lib/opencloud/storage/users", "Z"))
+        return mounts
 
     def seed(self, directory, image=None):
         for folder in self.mounts:
             (directory / folder).mkdir(mode=0o700)
+        bulk = self.bulk_root()
+        if bulk is not None:
+            bulk = child_path(bulk, directory.name)
+            (directory / "data/storage/users").mkdir(parents=True, mode=0o700)
         # The upstream image runs as UID/GID 1000. Only these two bind mounts
         # need that owner; the generation and credential files stay root-only.
-        command("chown", "1000:1000", *(str(directory / folder) for folder in self.mounts))
+        owners = [directory / folder for folder in self.mounts]
+        if bulk:
+            owners += [directory / "data/storage", directory / "data/storage/users", bulk]
+        command("chown", "1000:1000", *(str(path) for path in owners))
         credentials = self.root / "initial-admin.json"
         if credentials.exists():
             admin = json.loads(credentials.read_text())
@@ -706,7 +1001,7 @@ class OpenCloudApp(App):
         try:
             command("podman", "run", "--rm", "--name", self.name, "--pull=never",
                     "--network=none", "--user", "1000:1000", "--image-volume=ignore", "--log-driver=none",
-                    *self.mount_args(directory),
+                    *mount_args(self.opencloud_mounts(directory, bulk)),
                     "--env-file", str(CONFIG.parent / (self.app["name"] + ".env")),
                     "--env-file", str(env), image, "init", "--config-path", "/etc/opencloud",
                     "--insecure", str(self.app["settings"]["insecure"]).lower(), timeout=180)
@@ -717,14 +1012,14 @@ class OpenCloudApp(App):
 
     def matches(self, generation):
         info = self.inspect()
+        mounts = self.opencloud_mounts(self.data(generation), self.bulk_data(generation))
         return bool(info and info["State"]["Running"] and info["Image"] == generation["image"]
-                    and all(any(m.get("Source") == str(self.data(generation) / folder)
-                                and m.get("Destination") == target for m in info.get("Mounts", []))
-                            for folder, target in self.mounts.items()))
+                    and mounts_match(info, mounts))
 
     def start(self, generation):
         directory = self.data(generation)
-        if not all((directory / folder).is_dir() for folder in self.mounts) or not all(
+        mounts = self.opencloud_mounts(directory, self.bulk_data(generation))
+        if not all(source.is_dir() for source, _, _ in mounts) or not all(
             (directory / name).is_file() for name in ("server.env", "config/opencloud.yaml")
         ):
             raise RuntimeError("Generation data missing; refusing an empty replacement")
@@ -733,8 +1028,8 @@ class OpenCloudApp(App):
         command("systemd-run", "--scope", "--quiet", "--collect", "--slice=machine.slice",
                 "--unit=" + self.name + "-" + uuid.uuid4().hex,
                 "podman", "run", "--detach", "--name", self.name, "--pull=never",
-                "--restart=always", "--log-driver=none", "--health-cmd=none", "--image-volume=ignore",
-                "--network", "bridge", "--user", "1000:1000", *self.mount_args(directory),
+                "--restart=" + self.restart_policy(), "--log-driver=none", "--health-cmd=none", "--image-volume=ignore",
+                "--network", "bridge", "--user", "1000:1000", *mount_args(mounts),
                 "--publish", f"{self.app['settings']['web_port']}:9200/tcp",
                 "--env-file", str(CONFIG.parent / (self.app["name"] + ".env")),
                 "--env-file", str(directory / "server.env"), generation["image"], "server", timeout=180)
@@ -813,23 +1108,51 @@ class Status:
 
 
 def operate(config, action, root=ROOT):
-    apps = [{"immich": ImmichApp, "opencloud": OpenCloudApp, "unifi": UnifiApp}.get(a["kind"], App)(config, a, root)
+    storage = Storage(config.get("storage", {}), command)
+    presets = {"immich": ImmichApp, "opencloud": OpenCloudApp, "openwisp": OpenWispApp,
+               "transmission": TransmissionApp, "jellyfin": JellyfinApp}
+    apps = [presets.get(a["kind"], App)(config, a, root, storage)
             for a in config["apps"] if a["enabled"]]
+    # Refresh the consumer after the producer has committed its active generation.
+    apps.sort(key=lambda app: isinstance(app, JellyfinApp) and bool(app.app["settings"].get("transmission")),
+              reverse=action == "stop")
     status = Status(config, root)
-    if action == "check":
-        # A fresh installation has no accepted baseline to roll the OS back to.
-        return int(any(a.state["active"] and not a.healthy() for a in apps))
     if action == "stop":
         for app in apps:
             app.stop()
         return 0
+    manage = action in ("reconcile", "update")
+    for pool in storage.identities:
+        try:
+            storage.prepare(pool, start=manage)
+        except StorageUnavailable as error:
+            storage.errors[pool] = str(error)
+        if manage:
+            status.record("storage:" + pool, storage.errors.get(pool))
+    unavailable = {}
+    if not manage:
+        for app in apps:
+            try:
+                app.check_storage()
+            except StorageUnavailable as error:
+                unavailable[app] = str(error)
+    if action == "check":
+        # A missing bulk device is a storage fault, independent of the OS snapshot.
+        return int(any(a not in unavailable and a.state["active"] and not a.healthy() for a in apps))
     if action == "status":
-        print(json.dumps({"faults": status.state["faults"], "apps": {
-            a.app["name"]: {"healthy": a.healthy(), "active": a.state["active"], "pending": a.state["pending"],
-                              "setup": json.loads((a.root / "setup.json").read_text()) if (a.root / "setup.json").exists() else None} for a in apps}}, indent=2))
-        return int(bool(status.state["faults"]))
+        report = {"faults": status.state["faults"],
+                  "storage": {pool: storage.errors.get(pool, "mounted") for pool in storage.identities}, "apps": {}}
+        for app in apps:
+            setup = app.root / "setup.json"
+            report["apps"][app.app["name"]] = {
+                "healthy": app not in unavailable and app.healthy(),
+                "active": app.state["active"], "pending": app.state["pending"],
+                "setup": json.loads(setup.read_text()) if setup.exists() else None,
+            }
+        print(json.dumps(report, indent=2))
+        return int(bool(status.state["faults"] or storage.errors or unavailable))
     if action == "os-update":
-        if any(not a.state["active"] or not a.healthy() for a in apps):
+        if any(a not in unavailable and (not a.state["active"] or not a.healthy()) for a in apps):
             status.record("os", "OS update deferred: applications are unhealthy or not initialized")
             status.flush()
             return 1
@@ -842,10 +1165,11 @@ def operate(config, action, root=ROOT):
             return 1
         status.flush()
         return 0
-    failed = False
+    failed = bool(storage.errors)
     for app in apps:
         name = app.app["name"]
         try:
+            app.check_storage()
             # Updating one application must not prevent recovery of another.
             if action == "update" and app.app["auto_update"]:
                 app.update()
@@ -859,6 +1183,14 @@ def operate(config, action, root=ROOT):
             except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
                 failed = True
                 status.record(name + ":setup", "Home Assistant initialization needs attention; see setup status")
+        except StorageUnavailable as error:
+            failed = True
+            message = str(error)
+            try:
+                app.stop()
+            except (RuntimeError, OSError, subprocess.TimeoutExpired) as stop_error:
+                message += f". Failed to pause the service ({stop_error})"
+            status.record(name + ":runtime", message)
         except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
             failed = True
             # Runtime exceptions never include command output/environment secrets.

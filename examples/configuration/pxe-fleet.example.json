@@ -1,0 +1,41 @@
+{
+  "timezone": "Australia/Melbourne",
+  "image_size_mib": 65536,
+  "network": {
+    "address": "192.0.2.10/24",
+    "gateway": "192.0.2.1"
+  },
+  "apps": [
+    {
+      "name": "broker",
+      "kind": "mosquitto",
+      "settings": {
+        "users": [
+          {"username": "example-client", "password": {"secret_file": "secrets/mqtt.secret"}},
+          {"username": "thermostat", "password": {"secret_file": "secrets/thermostat-mqtt.secret"}}
+        ]
+      }
+    },
+    {
+      "name": "assistant",
+      "kind": "homeassistant",
+      "setup": "homeassistant-setup.json"
+    }
+  ],
+  "pxe_fleet": {
+    "controller_image": "ghcr.io/clammet/pxe-fleet:latest",
+    "config": {
+      "server_ip": "192.0.2.10",
+      "dns": ["192.0.2.1"],
+      "clients": []
+    },
+    "thermostat": {
+      "serial": "000000001234abcd",
+      "ip": "192.0.2.21",
+      "serial_device": "ttyACM0",
+      "mqtt_username": "thermostat",
+      "bundle_release_url": "https://api.github.com/repos/clammet/pxe-mqtt-thermostat/releases/latest",
+      "bundle_asset": "pxe-mqtt-thermostat-alpine.tar.gz"
+    }
+  }
+}

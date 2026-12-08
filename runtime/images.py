@@ -6,7 +6,27 @@ IMMICH_DATABASE = "ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.
 IMMICH_REDIS = "docker.io/valkey/valkey:9@sha256:c123e3715db63d06d4ad6964884037aa0d5d4d703939b9929954112889708e1d"
 
 
+OPENWISP_RELEASE_REPOSITORY = "ghcr.io/clammet/openwisp-container"
+OPENWISP_ROLES = {"server": "nginx", "websocket": "websocket", "api": "api",
+                  "celery": "dashboard", "celerybeat": "dashboard", "dashboard": "dashboard"}
+
+
+def openwisp_application_images(app):
+    repository = app["settings"].get("release_repository") or OPENWISP_RELEASE_REPOSITORY
+    return {component: f"{repository}/{role}:latest" for component, role in OPENWISP_ROLES.items()}
+
+
+def openwisp_release_version(versions):
+    if not versions or not all(isinstance(version, str) and version for version in versions) or len(set(versions)) != 1:
+        raise ValueError("OpenWISP application images must carry one matching release version")
+    return versions[0]
+
+
 def image_references(app):
+    if app["kind"] == "openwisp":
+        return {**openwisp_application_images(app),
+                "redis": "docker.io/library/redis:7-alpine",
+                "database": "docker.io/imresamu/postgis:15-3.4-alpine"}
     if app["kind"] != "immich":
         return {"server": app["image"]}
     settings = app["settings"]
@@ -24,9 +44,9 @@ def deployment_name(app, component):
     return app["name"] + ("" if component == "server" else "-" + component)
 
 
-def unifi_ports(app):
-    settings = app["settings"]
-    ports = [f"{settings['web_port']}:8443/tcp", "8080:8080/tcp", "3478:3478/udp", "10001:10001/udp"]
-    if settings["guest_portal"]:
-        ports.extend(("8880:8880/tcp", "8843:8843/tcp"))
-    return ports
+def transmission_ports(app):
+    return [f"{app['settings']['web_port']}:9091/tcp", "51413:51413/tcp", "51413:51413/udp"]
+
+
+def jellyfin_ports(app):
+    return [f"{app['settings']['web_port']}:8096/tcp"]

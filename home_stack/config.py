@@ -6,9 +6,12 @@ import json
 from pathlib import Path, PurePosixPath
 import os
 
-from .config_directory import expand, unifi_backup, validate_setup
-from runtime.images import (IMMICH_DATABASE, IMMICH_REDIS,
-                            deployment_name, image_references, unifi_ports)
+from .config_directory import expand, validate_setup
+from .pxe_fleet import (FLEET_CONTROLLER_IMAGE, FLEET_CONTROL_PORT, FLEET_RAM_HTTPS_PORT,
+                        THERMOSTAT_RELEASE_ASSET, THERMOSTAT_RELEASE_URL, fleet_ports, serial_suffix)
+from runtime.images import (IMMICH_DATABASE, IMMICH_REDIS, OPENWISP_RELEASE_REPOSITORY,
+                            deployment_name, image_references, jellyfin_ports, transmission_ports)
+from runtime.storage import UUID_RE, POOL_UUID_KEYS
 import re
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -23,6 +26,8 @@ DEFAULTS = {
                 "random_delay_seconds": 600, "health_timeout_seconds": 600,
                 "health_successes": 3, "retry_failed_after_hours": 24},
     "notifications": {"webhook_url": None},
+    "storage": {"nvme_bulk_mib": 0, "usb_uuid": None},
+    "pxe_fleet": None,
     "apps": [{"name": "pihole", "kind": "pihole"},
              {"name": "homeassistant", "kind": "homeassistant"},
              {"name": "immich", "kind": "immich"},
@@ -31,7 +36,7 @@ DEFAULTS = {
 COMMON = {"name": "", "kind": "container", "enabled": True, "auto_update": True,
           "image": "", "environment": {}, "ports": [], "network": "bridge",
           "data_path": "/data", "privileged": False, "health": {}, "settings": {},
-          "seed": None, "setup": None}
+          "bulk_pool": None, "seed": None, "setup": None}
 PRESETS = {
     "pihole": {"image": "docker.io/pihole/pihole:latest", "data_path": "/etc/pihole",
                "settings": {"admin_password": "", "web_port": 80,
@@ -50,9 +55,13 @@ PRESETS = {
     "opencloud": {"image": "docker.io/opencloudeu/opencloud:latest", "data_path": "/var/lib/opencloud",
                   "settings": {"web_port": 9200, "server_url": None, "admin_password": None,
                                "proxy_tls": True, "insecure": True}},
-    "unifi": {"image": "docker.io/jacobalberty/unifi:latest", "data_path": "/unifi",
-              "settings": {"web_port": 8443, "backup": None, "guest_portal": False,
-                           "inform_host": None}},
+    "openwisp": {"image": OPENWISP_RELEASE_REPOSITORY + "/nginx:latest",
+                 "settings": {"web_port": 8443, "domain": "openwisp.home.arpa", "admin_password": None,
+                              "release_repository": None}},
+    "transmission": {"image": "ghcr.io/clammet/transmission-container:latest", "data_path": "/config",
+                     "settings": {"web_port": 9091, "rpc_username": "transmission", "rpc_password": None}},
+    "jellyfin": {"image": "docker.io/jellyfin/jellyfin:latest", "data_path": "/config",
+                 "settings": {"web_port": 8096, "media": {"nvme": None, "usb": None}, "transmission": None}},
     "container": {},
 }
 
@@ -107,9 +116,109 @@ def url(value, name, https=False):
     return parsed
 
 
+def registry_reference(value):
+    ref = line(value, "image")
+    registry = ref.split("/", 1)[0]
+    if (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.:-]*/[a-zA-Z0-9_/.:@-]+", ref)
+            or not ("." in registry or ":" in registry or registry == "localhost")):
+        raise ValueError("Container image must be a fully qualified registry reference")
+    return ref
+
+
+def validate_pxe_fleet(value, config):
+    if value is None:
+        return
+    fleet = merge({"config": None, "thermostat": None, "controller_image": FLEET_CONTROLLER_IMAGE}, value, "pxe_fleet.")
+    if fleet["controller_image"] is not None:
+        registry_reference(fleet["controller_image"])
+    spec = fleet["config"]
+    if not isinstance(spec, dict):
+        raise ValueError("pxe_fleet.config must contain the PXE Fleet configuration")
+    address = ipaddress.IPv4Address(line(spec.get("server_ip"), "pxe_fleet.config.server_ip"))
+    if address.is_loopback or address.is_multicast or address.is_unspecified or int(address) == 0xffffffff:
+        raise ValueError("PXE Fleet requires a LAN IPv4 address")
+    static = config["network"]["address"]
+    if static and address != ipaddress.IPv4Interface(static).ip:
+        raise ValueError("PXE Fleet server_ip must match Home Stack's static address")
+    control_port = spec.get("control_port", FLEET_CONTROL_PORT)
+    integer(control_port, 1024, 65535, "pxe_fleet.config.control_port")
+    if control_port == 2049:
+        raise ValueError("PXE Fleet control_port conflicts with NFS")
+    ram_port = spec.get("ram_https_port", FLEET_RAM_HTTPS_PORT)
+    integer(ram_port, 1024, 65535, "pxe_fleet.config.ram_https_port")
+    clients = spec.get("clients", [])
+    if not isinstance(clients, list):
+        raise ValueError("pxe_fleet.config.clients must be an array")
+    serials, addresses, names = set(), {address}, set()
+
+    thermostat = fleet["thermostat"]
+    if thermostat is not None:
+        thermostat = merge({"serial": None, "ip": None, "hostname": "valve-thermostat",
+                            "device_id": "valve_thermostat", "name": "Valve Thermostat",
+                            "serial_device": "ttyACM0", "mqtt_username": "thermostat",
+                            "bundle_url": None, "bundle_sha256": None,
+                            "bundle_release_url": None, "bundle_asset": None},
+                           thermostat, "pxe_fleet.thermostat.")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,39}", line(thermostat["device_id"], "thermostat.device_id")):
+            raise ValueError("Invalid thermostat device_id")
+        if not line(thermostat["name"], "thermostat.name").strip():
+            raise ValueError("thermostat.name cannot be blank")
+        device = line(thermostat["serial_device"], "thermostat.serial_device")
+        if not re.fullmatch(r"[A-Za-z0-9_.:+-]+(?:/[A-Za-z0-9_.:+-]+)*", device) or any(
+            part in (".", "..") for part in device.split("/")
+        ):
+            raise ValueError("thermostat.serial_device must be relative to the Pi's device directory")
+        pinned = thermostat["bundle_url"] is not None or thermostat["bundle_sha256"] is not None
+        if pinned:
+            if thermostat["bundle_release_url"] is not None or thermostat["bundle_asset"] is not None:
+                raise ValueError("Configure the latest thermostat release or a pinned bundle")
+            url(thermostat["bundle_url"], "thermostat.bundle_url", https=True)
+            if any(c.isspace() for c in thermostat["bundle_url"]):
+                raise ValueError("Invalid thermostat bundle URL")
+            if not re.fullmatch(r"[a-fA-F0-9]{64}", line(thermostat["bundle_sha256"], "thermostat.bundle_sha256")):
+                raise ValueError("thermostat.bundle_sha256 must be a SHA-256 digest")
+            thermostat["bundle_sha256"] = thermostat["bundle_sha256"].lower()
+        else:
+            if thermostat["bundle_release_url"] is None:
+                thermostat["bundle_release_url"] = THERMOSTAT_RELEASE_URL
+            if thermostat["bundle_asset"] is None:
+                thermostat["bundle_asset"] = THERMOSTAT_RELEASE_ASSET
+            release_url = thermostat["bundle_release_url"]
+            url(release_url, "thermostat.bundle_release_url", https=True)
+            if any(c.isspace() for c in release_url):
+                raise ValueError("Invalid thermostat release URL")
+            if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}\.tar\.gz",
+                                line(thermostat["bundle_asset"], "thermostat.bundle_asset")):
+                raise ValueError("thermostat.bundle_asset must be a release archive filename")
+        username = line(thermostat["mqtt_username"], "thermostat.mqtt_username")
+        if not any(user["username"] == username for app in config["apps"]
+                   if app["enabled"] and app["kind"] == "mosquitto" for user in app["settings"]["users"]):
+            raise ValueError("thermostat.mqtt_username must name a user of the enabled Mosquitto preset")
+        fleet["thermostat"] = thermostat
+
+    if not clients and thermostat is None:
+        raise ValueError("PXE Fleet requires at least one client")
+    for client in clients + ([thermostat] if thermostat is not None else []):
+        if not isinstance(client, dict):
+            raise ValueError("PXE Fleet clients must be objects")
+        serial = serial_suffix(client.get("serial"))
+        ip = ipaddress.IPv4Address(line(client.get("ip"), "PXE Fleet client IP"))
+        hostname = line(client.get("hostname"), "PXE Fleet client hostname")
+        if not re.fullmatch(r"[a-z][a-z0-9-]{0,62}", hostname):
+            raise ValueError("Invalid PXE Fleet client hostname")
+        if serial in serials or ip in addresses or hostname in names:
+            raise ValueError("PXE Fleet client serial suffixes, IP addresses and hostnames must be unique")
+        serials.add(serial)
+        addresses.add(ip)
+        names.add(hostname)
+    if ("ram_https_port" in spec or thermostat is not None or any("alpine" in client for client in clients)) and ram_port in (control_port, 2049):
+        raise ValueError("PXE Fleet ram_https_port conflicts with NFS or the Fleet control port")
+    config["pxe_fleet"] = fleet
+
+
 def app_config(raw):
     if not isinstance(raw, dict) or not isinstance(raw.get("kind"), str) or raw["kind"] not in PRESETS:
-        raise ValueError("Each app requires kind: pihole, homeassistant, mosquitto, immich, opencloud, unifi, or container")
+        raise ValueError("Each app requires a supported kind: " + ", ".join(PRESETS))
     kind = raw["kind"]
     base = copy.deepcopy(COMMON)
     base.update(copy.deepcopy(PRESETS[kind]))
@@ -124,14 +233,31 @@ def app_config(raw):
             raise ValueError(f"apps.{key} must be boolean")
     line(app["image"], "image")
     for reference in image_references(app).values():
-        ref = line(reference, "image")
-        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.:-]*/[a-zA-Z0-9_/.:@-]+", ref) or not ("." in ref.split("/")[0] or ":" in ref.split("/")[0] or ref.startswith("localhost/")):
-            raise ValueError("Container image must be a fully qualified registry reference")
+        registry_reference(reference)
     if app["network"] not in ("bridge", "host"):
         raise ValueError("network must be bridge or host")
     path = PurePosixPath(line(app["data_path"], "data_path"))
     if not path.is_absolute() or str(path) == "/" or ".." in path.parts or any(c in str(path) for c in ":, "):
         raise ValueError("data_path must be a container directory")
+    if app["bulk_pool"] is not None:
+        if kind not in ("container", "immich", "opencloud", "transmission") or app["bulk_pool"] not in tuple(POOL_UUID_KEYS):
+            raise ValueError("bulk_pool must select nvme or usb for a generic container, Immich, OpenCloud or Transmission")
+        if kind == "container" and path.parts[1] == "bulk":
+            raise ValueError("A generic app's data_path must be separate from its /bulk mount")
+    if kind == "jellyfin":
+        integer(app["settings"]["web_port"], 1, 65535, "jellyfin.web_port")
+        configured_media = []
+        for pool, folder in app["settings"]["media"].items():
+            if folder is not None:
+                if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_. -]*(/[A-Za-z0-9_-][A-Za-z0-9_. -]*)*",
+                                    line(folder, f"jellyfin.media.{pool}")) or folder.split("/")[0] == "apps":
+                    raise ValueError("Jellyfin media must name a relative library directory outside apps/")
+                configured_media.append(pool)
+        transmission = app["settings"]["transmission"]
+        if transmission is not None:
+            line(transmission, "jellyfin.transmission")
+        if app["enabled"] and not (configured_media or transmission):
+            raise ValueError("Jellyfin requires a media directory or a Transmission source")
     if not isinstance(app["environment"], dict):
         raise ValueError("environment must be an object of strings")
     for key, value in app["environment"].items():
@@ -150,11 +276,10 @@ def app_config(raw):
                                     or key == "ADMIN_PASSWORD") and key not in {
                                         "OC_LOG_LEVEL", "OC_LOG_COLOR", "OC_LOG_PRETTY", "OC_DEFAULT_LANGUAGE"}:
             raise ValueError("OpenCloud storage, identity, networking and initialization environment values are managed")
-        if kind == "unifi" and (key.startswith(("UNIFI_", "MONGO", "PORTAL_")) or key in {
-            "BASEDIR", "DATADIR", "LOGDIR", "CERTDIR", "RUNDIR", "ORUNDIR", "ODATADIR", "OLOGDIR",
-            "DB_URI", "STATDB_URI", "DB_NAME", "SYSTEM_IP", "RUNAS_UID0", "BIND_PRIV", "UNSAFE_IO",
-            "LOTSOFDEVICES", "JVM_EXTRA_OPTS", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "PKGURL"}):
-            raise ValueError("UniFi database, paths, ports and initialization environment values are managed")
+        if kind == "transmission" and key.startswith(("TRANSMISSION_", "TR_")):
+            raise ValueError("Transmission paths and startup settings are managed")
+        if kind == "jellyfin" and key.upper().startswith(("JELLYFIN_", "FFMPEG")):
+            raise ValueError("Jellyfin environment paths and settings are managed")
     strings(app["ports"], "ports")
     for port in app["ports"]:
         match = re.fullmatch(r"(\d+):(\d+)/(tcp|udp)", port)
@@ -184,22 +309,40 @@ def app_config(raw):
                 raise ValueError("Immich config_file must contain valid JSON") from None
             if not isinstance(value, dict):
                 raise ValueError("Immich config_file must contain a JSON object")
-    if kind == "unifi":
-        s = app["settings"]
-        integer(s["web_port"], 1, 65535, "unifi.web_port")
-        if type(s["guest_portal"]) is not bool:
-            raise ValueError("unifi.guest_portal must be boolean")
-        if s["inform_host"] is not None and not re.fullmatch(
-            r"[A-Za-z0-9][A-Za-z0-9.-]*", line(s["inform_host"], "unifi.inform_host")
+    if kind == "openwisp":
+        settings = app["settings"]
+        integer(settings["web_port"], 1, 65535, "openwisp.web_port")
+        domain = line(settings["domain"], "openwisp.domain")
+        if len(domain) > 249 or domain == "home.arpa" or not re.fullmatch(
+            r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?", domain
         ):
-            raise ValueError("unifi.inform_host must be an IPv4 address or hostname")
-        # expand() compiled relative inputs before validation; direct app_config
-        # calls may only provide an already compiled backup.
-        if isinstance(s["backup"], str):
-            raise ValueError("UniFi backup must be resolved by the configuration loader")
-        s["backup"] = unifi_backup(Path.cwd(), s["backup"])
+            raise ValueError("OpenWISP domain must be a lowercase DNS name such as openwisp.home.arpa")
+        repository = settings["release_repository"]
+        if repository is not None and not re.fullmatch(
+            r"[a-z0-9.-]+(?::[0-9]+)?(?:/[a-z0-9][a-z0-9._-]*)+",
+            line(repository, "openwisp.release_repository"),
+        ):
+            raise ValueError("OpenWISP release_repository must be an untagged registry repository")
+        settings["release_repository"] = repository or OPENWISP_RELEASE_REPOSITORY
+        published_image = image_references(app)["server"]
+        if app["image"] not in (base["image"], published_image) or app["environment"] or app["seed"] is not None:
+            raise ValueError("OpenWISP uses managed ARM64 images and settings")
+        app["image"] = published_image
+        password = settings["admin_password"]
+        if password is not None and len(line(password, "openwisp.admin_password")) < 12:
+            raise ValueError("OpenWISP admin_password must contain at least 12 characters")
+    if kind == "transmission":
+        settings = app["settings"]
+        integer(settings["web_port"], 1, 65535, "transmission.web_port")
+        if app["enabled"] and app["bulk_pool"] is None:
+            raise ValueError("Transmission requires an NVMe or USB bulk pool")
+        if not re.fullmatch(r"[a-zA-Z0-9_.-]+", line(settings["rpc_username"], "transmission.rpc_username")):
+            raise ValueError("Invalid Transmission RPC username")
+        password = settings["rpc_password"]
+        if password is not None and (len(line(password, "transmission.rpc_password")) < 12 or password.startswith("{")):
+            raise ValueError("Transmission RPC passwords need at least 12 characters and cannot start with {")
         if app["seed"] is not None:
-            raise ValueError("UniFi initialization uses settings.backup, not data directory seeds")
+            raise ValueError("Transmission initialization uses settings")
     if kind == "opencloud":
         s = app["settings"]
         integer(s["web_port"], 1, 65535, "opencloud.web_port")
@@ -306,6 +449,12 @@ def load(path=None, overrides=()):
     except (ValueError, ZoneInfoNotFoundError) as error:
         raise ValueError("Unknown IANA timezone") from error
     integer(config["image_size_mib"], 16384, 1048576, "image_size_mib")
+    storage = config["storage"]
+    integer(storage["nvme_bulk_mib"], 0, config["image_size_mib"] - 16384, "storage.nvme_bulk_mib")
+    if 0 < storage["nvme_bulk_mib"] < 512:
+        raise ValueError("The NVMe bulk partition must be at least 512 MiB")
+    if storage["usb_uuid"] is not None and not re.fullmatch(UUID_RE, line(storage["usb_uuid"], "storage.usb_uuid")):
+        raise ValueError("storage.usb_uuid must be the Btrfs filesystem UUID")
     strings(config["ssh_authorized_keys"], "ssh_authorized_keys")
     for key in config["ssh_authorized_keys"]:
         if not re.fullmatch(r"(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)) [A-Za-z0-9+/]+={0,3}(?: .*)?", key):
@@ -341,7 +490,12 @@ def load(path=None, overrides=()):
     if not isinstance(config["apps"], list) or not config["apps"]:
         raise ValueError("apps must be a nonempty array")
     config["apps"] = [app_config(app) for app in config["apps"]]
+    validate_pxe_fleet(config["pxe_fleet"], config)
+    transmission_apps = {app["name"] for app in config["apps"] if app["enabled"] and app["kind"] == "transmission"}
     names, deployments, presets, ports = set(), set(), set(), set()
+    fleet = config["pxe_fleet"]
+    pxe_ports = set(fleet_ports(fleet["config"], thermostat=fleet["thermostat"] is not None)) if fleet else set()
+    ports.update(pxe_ports)
     for app in config["apps"]:
         if app["name"] in names:
             raise ValueError("App names must be unique")
@@ -349,6 +503,15 @@ def load(path=None, overrides=()):
         if not app["enabled"]:
             continue
         kind = app["kind"]
+        used_pools = [app["bulk_pool"]] if app["bulk_pool"] else []
+        if kind == "jellyfin":
+            used_pools.extend(pool for pool, folder in app["settings"]["media"].items() if folder is not None)
+            source = app["settings"]["transmission"]
+            if source is not None and source not in transmission_apps:
+                raise ValueError("jellyfin.transmission must name an enabled Transmission app")
+        for pool in used_pools:
+            if not storage["nvme_bulk_mib" if pool == "nvme" else "usb_uuid"]:
+                raise ValueError(f"{app['name']} references an unconfigured {pool} bulk pool")
         for component in image_references(app):
             name = deployment_name(app, component)
             if name in deployments:
@@ -369,8 +532,21 @@ def load(path=None, overrides=()):
             bindings = [f"{app['settings']['web_port']}:2283/tcp"]
         if kind == "opencloud":
             bindings = [f"{app['settings']['web_port']}:9200/tcp"]
-        if kind == "unifi":
-            bindings = unifi_ports(app)
+        if kind == "openwisp":
+            bindings = [f"{app['settings']['web_port']}:443/tcp"]
+        if kind == "transmission":
+            bindings = transmission_ports(app)
+        if kind == "jellyfin":
+            bindings = jellyfin_ports(app)
+        if kind == "container" and app["network"] == "host" and pxe_ports:
+            health = app["health"]
+            if health["kind"] == "http":
+                parsed = urlsplit(health["url"])
+                port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            else:
+                port = health["port"]
+            if (port, "tcp") in pxe_ports:
+                raise ValueError("Conflicting host port")
         for binding in bindings:
             host, _, protocol = re.split(r"[:/]", binding)
             pair = (int(host), protocol)

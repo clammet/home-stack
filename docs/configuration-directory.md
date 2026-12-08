@@ -1,6 +1,6 @@
 # Configuration directories and first-install setup
 
-Keep appliance-specific inputs in a separate private directory. The builder never copies that checkout wholesale: it reads `config.json`, explicitly referenced secret/setup files, UniFi backups, and the selected application seed trees. Git metadata, databases and hidden state are not accepted as seed inputs.
+Keep appliance-specific inputs in a separate private directory. The builder never copies that checkout wholesale: it reads `config.json`, explicitly referenced secret/setup files and the selected application seed trees. Git metadata, databases and hidden state are not accepted as seed inputs.
 
 ```sh
 python3 build.py --config-dir examples/configuration --render-only build/example
@@ -97,9 +97,9 @@ The synthetic configuration enables Immich with normal onboarding and UI-managed
 
 The synthetic configuration also enables OpenCloud over HTTPS on port 9200. It initializes its embedded identity services and `admin` account before presenting the login page. Omit `settings.admin_password` to generate private initial credentials, or supply a secret reference. `settings.server_url` selects the canonical HTTPS URL; `proxy_tls` and `insecure` configure direct self-signed TLS or an existing HTTPS reverse proxy. Partial configuration/data seeds are rejected. See [OpenCloud first login, settings and updates](opencloud.md).
 
-## UniFi Network preset
+## OpenWISP and Transmission presets
 
-The optional `unifi` preset accepts `"settings": {"backup": "secrets/network.unf"}`. The path is relative to the configuration directory, must stay inside it, and cannot traverse symlinks. Backups are binary, nonempty `.unf` files of at most 128 MiB, with a separate size limit from text seeds. The loader embeds the exact bytes into the private configuration so they survive the macOS VM transfer without copying the private checkout. UniFi itself validates and restores the backup on the first data generation. Later restarts and updates preserve the restored database and UI edits. See [UniFi configuration and restoration](unifi.md).
+Both presets generate first-login credentials on the appliance. To supply your own, use a relative `secret_file` reference in OpenWISP's `settings.admin_password` or Transmission's `settings.rpc_password`. See [OpenWISP setup](openwisp.md) and [Transmission setup](transmission.md).
 
 ## Validation
 

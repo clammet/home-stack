@@ -4,7 +4,10 @@ import json
 from pathlib import Path
 import shlex
 import shutil
-from runtime.images import deployment_name, image_references, unifi_ports
+from .pxe_fleet import (FLEET_ARCHIVE, QUADLET, THERMOSTAT_PACKAGE,
+                        fleet_ports, fleet_spec, load_image_script, serial_suffix, thermostat_toml)
+from runtime.images import deployment_name, image_references, jellyfin_ports, transmission_ports
+from runtime.storage import POOL_ROOT, POOL_UUID_KEYS, mount_unit
 
 RUNTIME = Path(__file__).resolve().parents[1] / "runtime" / "controller.py"
 
@@ -47,11 +50,6 @@ def environment(config, app):
                    PROXY_TLS=str(app["settings"]["proxy_tls"]).lower(),
                    OC_INSECURE=str(app["settings"]["insecure"]).lower())
         env.setdefault("OC_LOG_LEVEL", "error")
-    if app["kind"] == "unifi":
-        env.update(RUNAS_UID0="false", BIND_PRIV="false", UNIFI_HTTP_PORT="8080",
-                   UNIFI_HTTPS_PORT="8443", PORTAL_HTTP_PORT="8880", PORTAL_HTTPS_PORT="8843")
-        if app["settings"]["inform_host"] is not None:
-            env["SYSTEM_IP"] = app["settings"]["inform_host"]
     return env
 
 
@@ -68,12 +66,77 @@ WantedBy=timers.target
 """
 
 
-def render(config, destination):
+def pxe_fleet_seed(config, payload):
+    write(payload, "fleet.yaml", json.dumps(fleet_spec(config), indent=2) + "\n")
+    write(payload, "pxe-fleet.container", QUADLET, 0o644)
+    write(payload, "pxe-fleet-load-image.sh", load_image_script(config["pxe_fleet"]["controller_image"]))
+    script = f"""install -d -m 700 /etc/pxe-fleet /var/lib/pxe-fleet
+install -d -m 755 /etc/containers/systemd
+install -m 644 payload/pxe-fleet.container /etc/containers/systemd/
+install -m 600 payload/fleet.yaml /etc/pxe-fleet/
+install -m 700 payload/pxe-fleet-load-image.sh /etc/pxe-fleet/load-image.sh
+install -m 600 /run/home-stack-bootstrap/archives/{FLEET_ARCHIVE} /var/lib/pxe-fleet/bootstrap.tar
+"""
+    thermostat = config["pxe_fleet"]["thermostat"]
+    if thermostat is not None:
+        write(payload, "thermostat.toml", thermostat_toml(config))
+        serial = serial_suffix(thermostat["serial"])
+        script += f"""private=/var/lib/pxe-fleet/private
+client_data="$private/{serial}"
+thermostat_data="$client_data/{THERMOSTAT_PACKAGE}"
+for path in "$private" "$client_data" "$thermostat_data" "$thermostat_data/config.toml"; do
+    test ! -L "$path"
+done
+install -d -m 0700 "$private" "$client_data" "$thermostat_data"
+if [ ! -e "$thermostat_data/config.toml" ]; then
+    seed_config=$(mktemp "$thermostat_data/.home-stack-config.XXXXXX")
+    install -m 0600 payload/thermostat.toml "$seed_config"
+    mv -T "$seed_config" "$thermostat_data/config.toml"
+fi
+"""
+    return script
+
+
+def storage_units(storage, units):
+    for pool, key in POOL_UUID_KEYS.items():
+        if storage.get(key):
+            write(units, mount_unit(pool), f"""[Unit]
+Description=Home Stack {pool} bulk storage
+JobTimeoutSec=12s
+[Mount]
+What=/dev/disk/by-uuid/{storage[key]}
+Where={POOL_ROOT / pool}
+Type=btrfs
+Options=rw,noatime,compress=zstd:1,nosuid,nodev,noexec,nofail
+TimeoutSec=10s
+DirectoryMode=0755
+""", 0o644)
+    if storage.get("usb_uuid"):
+        unit = mount_unit("usb")
+        write(units, "home-stack-usb-scrub.service", f"""[Unit]
+Description=Check and scrub the USB mirror
+Requires={unit}
+After={unit}
+[Service]
+Type=oneshot
+ExecStart=btrfs scrub start -B {POOL_ROOT / 'usb'}
+TimeoutStartSec=infinity
+""", 0o644)
+        write(units, "home-stack-usb-scrub.timer",
+              timer("home-stack-usb-scrub", "monthly", 3600), 0o644)
+
+
+def render(config, destination, *, nvme_uuid=None):
     root = Path(destination)
     root.mkdir(parents=True, mode=0o700)
     root.chmod(0o700)
     payload = root / "payload"
     apps = [a for a in config["apps"] if a["enabled"]]
+    jellyfin = any(a["kind"] == "jellyfin" for a in apps)
+    storage = dict(config.get("storage", {}), nvme_uuid=nvme_uuid)
+    if bool(storage.get("nvme_bulk_mib")) != bool(nvme_uuid):
+        raise ValueError("Rendering NVMe bulk storage requires its filesystem UUID")
+    pxe_fleet = config.get("pxe_fleet")
     n = config["network"]
     network = f"""[connection]
 id=home-stack-wired
@@ -90,7 +153,9 @@ dns-priority=-100
     if n["address"]:
         network += f"address1={n['address']},{n['gateway']}\n"
     network += "[ipv6]\nmethod=disabled\n"
-    write(payload, "config.json", json.dumps(config, indent=2) + "\n")
+    runtime_config = {key: value for key, value in config.items() if key != "pxe_fleet"}
+    runtime_config["storage"] = storage
+    write(payload, "config.json", json.dumps(runtime_config, indent=2) + "\n")
     for app in apps:
         write(payload, app["name"] + ".env", "".join(f"{k}={v}\n" for k, v in environment(config, app).items()))
         if app["kind"] == "immich":
@@ -101,6 +166,10 @@ dns-priority=-100
     shutil.copyfile(RUNTIME, payload / "controller.py")
     shutil.copyfile(RUNTIME.with_name("ha_setup.py"), payload / "ha_setup.py")
     shutil.copyfile(RUNTIME.with_name("images.py"), payload / "images.py")
+    shutil.copyfile(RUNTIME.with_name("storage.py"), payload / "storage.py")
+    if jellyfin:
+        for name in ("ffmpeg", "ffprobe"):
+            write(payload, f"jellyfin/{name}", (RUNTIME.parent / "jellyfin" / name).read_text(), 0o755)
     write(payload, "authorized_keys", "\n".join(config["ssh_authorized_keys"]) + "\n")
     write(payload, "journald.conf", f"""[Journal]
 Storage={config['logging']['storage']}
@@ -112,6 +181,7 @@ ForwardToConsole=no
 ForwardToWall=no
 """, 0o644)
     units = payload / "units"
+    storage_units(storage, units)
     for service, action in (("home-stack", "reconcile"), ("home-stack-update", "update"), ("home-stack-os-update", "os-update")):
         write(units, service + ".service", f"""[Unit]
 Description=Home Stack {action}
@@ -136,11 +206,22 @@ Unit=home-stack.service
 WantedBy=timers.target
 """, 0o644)
     enabled = ["home-stack.service", "home-stack.timer"]
+    if storage.get("usb_uuid"):
+        enabled.append("home-stack-usb-scrub.timer")
     for key, service in (("container_calendar", "home-stack-update"), ("os_calendar", "home-stack-os-update")):
         if config["updates"][key]:
             write(units, service + ".timer", timer(service, config["updates"][key], config["updates"]["random_delay_seconds"]), 0o644)
             enabled.append(service + ".timer")
     encoded = base64.b64encode(network.encode()).decode()
+    packages = "podman python3 health-checker curl bluez"
+    if any(a["kind"] in ("immich", "opencloud", "jellyfin", "openwisp", "transmission") for a in apps):
+        packages += " netavark aardvark-dns"
+    if any(a["kind"] == "openwisp" for a in apps):
+        packages += " openssl"
+    if nvme_uuid or storage.get("usb_uuid"):
+        packages += " btrfsprogs util-linux"
+    jellyfin_install = ("install -d -m 755 /etc/home-stack/jellyfin\n"
+                        "install -m 755 payload/jellyfin/* /etc/home-stack/jellyfin/\n") if jellyfin else ""
     script = f"""#!/bin/bash
 # combustion: network prepare
 set -euo pipefail
@@ -150,14 +231,14 @@ printf '%s' '{encoded}' | base64 -d > /etc/NetworkManager/system-connections/hom
 chmod 600 /etc/NetworkManager/system-connections/home-stack.nmconnection
 if [ "${{1-}}" = --prepare ]; then exit 0; fi
 
-zypper --non-interactive install --no-recommends podman python3 health-checker curl bluez{' netavark aardvark-dns' if any(a['kind'] in ('immich', 'opencloud') for a in apps) else ''}
+zypper --non-interactive install --no-recommends {packages}
 # Persistent subvolumes must be mounted inside the first-boot transaction.
 mountpoint -q /var || mount /var
 mountpoint -q /usr/local || mount /usr/local
 install -d -m 700 /etc/home-stack /var/lib/home-stack
 install -m 600 payload/config.json payload/*.env /etc/home-stack/
-install -m 644 payload/controller.py payload/ha_setup.py payload/images.py /etc/home-stack/
-install -m 644 payload/units/* /etc/systemd/system/
+install -m 644 payload/controller.py payload/ha_setup.py payload/images.py payload/storage.py /etc/home-stack/
+{jellyfin_install}install -m 644 payload/units/* /etc/systemd/system/
 printf '%s\\n' {shlex.quote(config['hostname'])} > /etc/hostname
 ln -snf {shlex.quote('/usr/share/zoneinfo/' + config['timezone'])} /etc/localtime
 
@@ -173,6 +254,8 @@ trap 'umount /run/home-stack-bootstrap' EXIT
             archive = deployment_name(app, component)
             target = "bootstrap.tar" if component == "server" else "bootstrap-" + component + ".tar"
             script += f"install -m 600 /run/home-stack-bootstrap/archives/{archive}.tar /var/lib/home-stack/{name}/{target}\n"
+    if pxe_fleet:
+        script += pxe_fleet_seed(config, payload)
     script += f"""umount /run/home-stack-bootstrap
 trap - EXIT
 mkdir -p /etc/systemd/resolved.conf.d /etc/NetworkManager/conf.d
@@ -182,7 +265,7 @@ ln -snf /run/NetworkManager/resolv.conf /etc/resolv.conf
 systemctl mask transactional-update.timer podman-auto-update.timer kiwi-repart.service
 printf 'REBOOT_METHOD=systemd\\nUPDATE_METHOD=dup\\n' > /etc/transactional-update.conf
 systemctl enable NetworkManager.service NetworkManager-wait-online.service health-checker.service {' '.join(enabled)}
-# The filesystem size is fixed by the builder because the seed is last.
+# The builder fixes the filesystem boundaries.
 passwd -l root
 mkdir -p /etc/ssh/sshd_config.d
 printf 'PasswordAuthentication no\\nKbdInteractiveAuthentication no\\nPermitRootLogin prohibit-password\\n' > /etc/ssh/sshd_config.d/home-stack.conf
@@ -206,8 +289,12 @@ printf 'PasswordAuthentication no\\nKbdInteractiveAuthentication no\\nPermitRoot
             ports = [f"{app['settings']['web_port']}:2283/tcp"]
         elif app["kind"] == "opencloud":
             ports = [f"{app['settings']['web_port']}:9200/tcp"]
-        elif app["kind"] == "unifi":
-            ports = unifi_ports(app)
+        elif app["kind"] == "openwisp":
+            ports = [f"{app['settings']['web_port']}:443/tcp"]
+        elif app["kind"] == "transmission":
+            ports = transmission_ports(app)
+        elif app["kind"] == "jellyfin":
+            ports = jellyfin_ports(app)
         elif app["network"] == "host":
             port = app["health"].get("port")
             if app["health"]["kind"] == "http":
@@ -221,6 +308,10 @@ printf 'PasswordAuthentication no\\nKbdInteractiveAuthentication no\\nPermitRoot
             script += f"    firewall-offline-cmd --add-port={host}/{protocol}\n"
     if config["ssh_authorized_keys"]:
         script += "    firewall-offline-cmd --add-service=ssh\n"
+    if pxe_fleet:
+        for port, protocol in fleet_ports(pxe_fleet["config"], thermostat=pxe_fleet["thermostat"] is not None):
+            rule = "--add-service=tftp" if (port, protocol) == (69, "udp") else f"--add-port={port}/{protocol}"
+            script += f"    firewall-offline-cmd {rule}\n"
     script += """fi
 mkdir -p /etc/systemd/system/health-checker.service.d
 cat > /etc/systemd/system/health-checker.service.d/home-stack.conf <<'UNIT'

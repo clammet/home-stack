@@ -90,6 +90,58 @@ class DeploymentTests(unittest.TestCase):
         self.assertIsNone(self.app.state['pending'])
         self.assertEqual(len(list(self.app.root.glob('gen-*'))), 1)
 
+    def test_bulk_update_rollback_restores_matching_files_and_database(self):
+        pool = (self.root / 'pool').resolve()
+        pool.mkdir()
+        self.app.app['bulk_pool'] = 'nvme'
+        self.app.storage.identities['nvme'] = 'fixture-uuid'
+        with patch.object(self.app.storage, 'path', return_value=pool):
+            self.app.deploy('old')
+            old = copy.deepcopy(self.app.state['active'])
+            (self.app.bulk_data(old) / 'photo').write_text('original')
+            start = self.app.start
+
+            def mutate_candidate(generation):
+                start(generation)
+                if generation['image'] == 'new':
+                    (self.app.bulk_data(generation) / 'photo').write_text('changed')
+
+            self.app.unhealthy = {'new'}
+            with patch.object(self.app, 'start', side_effect=mutate_candidate), self.assertRaises(RuntimeError):
+                self.app.deploy('new')
+            self.assertEqual(self.app.state['active'], old)
+            self.assertEqual((self.app.bulk_data(old) / 'photo').read_text(), 'original')
+            self.assertEqual((self.app.data(old) / 'database').read_text(), 'old')
+            self.assertEqual(list(self.app.bulk_root().glob('gen-*')), [self.app.bulk_data(old)])
+
+    def test_missing_bulk_pool_skips_only_dependent_app(self):
+        self.config['storage']['usb_uuid'] = 'missing'
+        next(app for app in self.config['apps'] if app['kind'] == 'opencloud')['bulk_pool'] = 'usb'
+        visited = []
+        with patch.object(runtime.App, 'reconcile', lambda app: visited.append(app.app['name'])):
+            self.assertEqual(runtime.operate(self.config, 'reconcile', self.root), 1)
+        self.assertEqual(visited, ['pihole', 'homeassistant', 'immich'])
+        status = json.loads((self.root / 'status.json').read_text())
+        self.assertIn('storage:usb', status['faults'])
+        self.assertIn('opencloud:runtime', status['faults'])
+        self.assertFalse((self.root / 'opencloud/state.json').exists())
+
+    def test_new_installation_cannot_claim_external_generations_from_lost_nvme(self):
+        pool = (self.root / 'pool').resolve()
+        pool.mkdir()
+        self.app.app['bulk_pool'] = 'usb'
+        self.app.storage.identities['usb'] = 'fixture-uuid'
+        with patch.object(self.app.storage, 'path', return_value=pool):
+            self.app.deploy('old')
+            original = self.app.bulk_data(self.app.state['active'])
+            (original / 'photo').write_text('original')
+        new_install = FakeApp(self.config, self.app.app, self.root / 'new-ssd')
+        new_install.storage.identities['usb'] = 'fixture-uuid'
+        with patch.object(new_install.storage, 'path', return_value=pool):
+            with self.assertRaisesRegex(runtime.StorageUnavailable, 'another installation'):
+                new_install.deploy('new')
+        self.assertEqual((original / 'photo').read_text(), 'original')
+
     def test_power_loss_during_candidate_recovers_from_durable_journal(self):
         self.app.deploy('old')
         self.app.crash = 'new'

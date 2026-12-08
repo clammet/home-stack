@@ -247,6 +247,27 @@ class OpenCloudDeploymentTests(unittest.TestCase):
             self.app.start(generation)
         commands.assert_not_called()
 
+    def test_bulk_users_mount_is_present_in_both_init_and_server(self):
+        self.app.app['bulk_pool'] = 'usb'
+        self.app.storage.identities['usb'] = 'fixture-uuid'
+        pool = (self.root / 'usb').resolve()
+        pool.mkdir()
+        generation = {'image': 'old', 'data': 'gen-' + 'a' * 32, 'bulk_uuid': 'fixture-uuid'}
+        directory = self.app.data(generation)
+        directory.mkdir()
+        with (patch.object(self.app.storage, 'path', return_value=pool),
+              patch.object(self.app, 'inspect', return_value=None),
+              patch.object(controller, 'command', side_effect=initialize) as commands):
+            self.app.prepare_bulk_root()
+            bulk = self.app.bulk_data(generation)
+            bulk.mkdir()
+            self.app.seed(directory, 'old')
+            self.app.start(generation)
+        for step in ('init', 'server'):
+            args = next(call.args for call in commands.call_args_list if step in call.args)
+            self.assertIn(f'{bulk}:/var/lib/opencloud/storage/users:Z', args)
+            self.assertIn(f'{directory / "data"}:/var/lib/opencloud:Z', args)
+
     def test_health_checks_status_and_identity_using_the_persisted_url(self):
         generation, _ = self.seed()
         self.app.state['pending'] = generation

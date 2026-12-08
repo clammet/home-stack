@@ -1,0 +1,14 @@
+{
+  "image_size_mib": 488000,
+  "storage": {
+    "nvme_bulk_mib": 244000,
+    "usb_uuid": "00000000-0000-4000-8000-000000000000"
+  },
+  "apps": [
+    {"name": "pihole", "kind": "pihole", "settings": {"admin_password": "REPLACE-WITH-A-PRIVATE-PASSWORD"}},
+    {"name": "homeassistant", "kind": "homeassistant"},
+    {"name": "immich", "kind": "immich", "bulk_pool": "nvme"},
+    {"name": "opencloud", "kind": "opencloud", "bulk_pool": "usb"},
+    {"name": "jellyfin", "kind": "jellyfin", "settings": {"media": {"usb": "media"}}}
+  ]
+}

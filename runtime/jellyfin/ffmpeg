@@ -1,0 +1,15 @@
+#!/bin/sh
+# Jellyfin queries FFmpeg capabilities at startup. Playback may only use
+# original files, so reject any invocation that would create a stream.
+case "$#:$1" in
+    1:-version|1:-encoders|1:-decoders|1:-filters|1:-hwaccels)
+        exec /usr/lib/jellyfin-ffmpeg/ffmpeg "$@"
+        ;;
+    2:-h)
+        case "$2" in
+            filter=*|bsf=*) exec /usr/lib/jellyfin-ffmpeg/ffmpeg "$@" ;;
+        esac
+        ;;
+esac
+echo 'FFmpeg processing is disabled by the Home Stack Jellyfin preset.' >&2
+exit 1

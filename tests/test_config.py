@@ -96,3 +96,12 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(parsed['apps'][-1]['data_path'], '/data')
         self.assertEqual(parsed['apps'][-1]['environment'], {'MODE': 'safe'})
         self.assertIsNone(load(EXAMPLE, ['updates.os_calendar=null'])['updates']['os_calendar'])
+
+    def test_jellyfin_requires_a_real_pool_and_confined_media_path(self):
+        raw = {'storage': {'nvme_bulk_mib': 8192}, 'apps': [
+            {'name': 'jellyfin', 'kind': 'jellyfin', 'settings': {'media': {'nvme': 'Media/Films'}}}]}
+        self.assertEqual(self.parse(raw)['apps'][0]['settings']['media'], {'nvme': 'Media/Films', 'usb': None})
+        for media in ({'usb': 'Media'}, {'nvme': '../Media'}, {'nvme': 'apps/immich'}, {}):
+            with self.subTest(media=media), self.assertRaises(ValueError):
+                raw['apps'][0]['settings']['media'] = media
+                self.parse(raw)

@@ -55,10 +55,15 @@
       "settings": {"web_port": 9200, "server_url": null}
     },
     {
-      "name": "unifi",
-      "kind": "unifi",
+      "name": "openwisp",
+      "kind": "openwisp",
       "enabled": false,
-      "settings": {"web_port": 8443, "backup": null, "inform_host": null}
+      "settings": {"web_port": 8443, "domain": "openwisp.home.arpa"}
+    },
+    {
+      "name": "transmission",
+      "kind": "transmission",
+      "enabled": false
     }
   ]
 }

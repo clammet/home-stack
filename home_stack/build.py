@@ -13,11 +13,13 @@ import sys
 import tempfile
 import urllib.request
 import urllib.parse
+import uuid
 
 from .config import load
 from .provision import render
+from .pxe_fleet import FLEET_ARCHIVE, FLEET_IMAGE
 from .targets import UPSTREAM_BASE, validate_elf, validate_container
-from runtime.images import deployment_name, image_references
+from runtime.images import OPENWISP_ROLES, deployment_name, image_references, openwisp_release_version
 
 MIB = 1024 * 1024
 
@@ -53,30 +55,31 @@ def download(url, path):
         shutil.copyfileobj(response, output, 8 * MIB)
 
 
-def layout(table, total_mib, seed_mib):
-    """Calculate a non-shrinking root extension and an aligned final seed."""
+def layout(table, total_mib, seed_mib, bulk_mib=0):
+    """Calculate a non-shrinking root extension and aligned new partitions."""
     if table.get("sectorsize", 512) != 512 or table["label"] not in ("gpt", "dos"):
         raise ValueError("Expected GPT/MBR with 512-byte sectors")
     parts = table["partitions"]
     numbers = [int(re.search(r"(\d+)$", p["node"]).group(1)) for p in parts]
     if not parts or numbers != list(range(1, len(parts) + 1)):
         raise ValueError("Expected contiguous partition numbers")
-    if table["label"] == "dos" and (len(parts) >= 4 or any(p["type"].lower() in ("5", "f", "85") for p in parts)):
-        raise ValueError("No free MBR primary partition slot")
+    if table["label"] == "dos" and (len(parts) + 1 + bool(bulk_mib) > 4
+                                    or any(p["type"].lower() in ("5", "f", "85") for p in parts)):
+        raise ValueError("Not enough free MBR primary partition slots")
     if parts != sorted(parts, key=lambda p: p["start"]):
         raise ValueError("Expected partitions in physical order")
     if any(a["start"] + a["size"] > b["start"] for a, b in zip(parts, parts[1:])):
         raise ValueError("Overlapping base partitions")
     # Leave 1 MiB at end for backup GPT, even for DOS images.
-    seed_start = (total_mib - seed_mib - 1) * 2048
+    seed_start = (total_mib - bulk_mib - seed_mib - 1) * 2048
     root = parts[-1]
     if seed_start < root["start"] + root["size"]:
         raise ValueError("image_size_mib would shrink the base filesystem; use a larger image")
     return len(parts), seed_start - root["start"], seed_start, seed_mib * 2048
 
 
-def partition_script(dump, table, total_mib, seed_mib):
-    number, root_size, seed_start, seed_size = layout(table, total_mib, seed_mib)
+def partition_script(dump, table, total_mib, seed_mib, bulk_mib=0):
+    number, root_size, seed_start, seed_size = layout(table, total_mib, seed_mib, bulk_mib)
     lines = []
     root_node = table["partitions"][-1]["node"]
     for line in dump.splitlines():
@@ -90,6 +93,9 @@ def partition_script(dump, table, total_mib, seed_mib):
     kind = "0FC63DAF-8483-4772-8E79-3D69D8477DE4" if table["label"] == "gpt" else "83"
     node = re.sub(r"\d+$", str(number + 1), root_node)
     lines.append(f"{node} : start={seed_start}, size={seed_size}, type={kind}")
+    if bulk_mib:
+        node = re.sub(r"\d+$", str(number + 2), root_node)
+        lines.append(f"{node} : start={seed_start + seed_size}, size={bulk_mib * 2048}, type={kind}")
     return "\n".join(lines) + "\n"
 
 
@@ -119,11 +125,13 @@ def seed_size_mib(payload_bytes):
     return max(512, (payload_bytes + payload_bytes // 8 + 256 * MIB + MIB - 1) // MIB)
 
 
-def assemble(raw, combustion, total_mib, workspace, archives):
+def assemble(raw, combustion, total_mib, workspace, archives, *, bulk_mib=0, bulk_uuid=None):
+    if bool(bulk_mib) != bool(bulk_uuid):
+        raise ValueError("NVMe bulk partition size and UUID must be supplied together")
     table = json.loads(run("sfdisk", "--json", raw))["partitiontable"]
     payload_bytes = sum(p.stat().st_size for p in archives.iterdir()) + sum(p.stat().st_size for p in combustion.rglob("*") if p.is_file())
     seed_mib = seed_size_mib(payload_bytes)
-    number, _, _, _ = layout(table, total_mib, seed_mib)
+    number, _, _, _ = layout(table, total_mib, seed_mib, bulk_mib)
     # Inspect BEFORE rewriting partition boundaries. Require the official layout
     # shape and matching MicroOS root architecture, not an arbitrary disk image.
     with loop_device(raw) as device:
@@ -138,7 +146,7 @@ def assemble(raw, combustion, total_mib, workspace, archives):
                 elf = stream.read(20)
             validate_elf(elf)
     dump = run("sfdisk", "--dump", raw)
-    script = partition_script(dump, table, total_mib, seed_mib)
+    script = partition_script(dump, table, total_mib, seed_mib, bulk_mib)
     with raw.open("r+b") as stream:
         stream.truncate(total_mib * MIB)
     run("sfdisk", "--no-reread", "--no-tell-kernel", raw, input=script)
@@ -151,6 +159,9 @@ def assemble(raw, combustion, total_mib, workspace, archives):
             shutil.copytree(combustion, mount / "combustion")
             shutil.copytree(archives, mount / "archives")
             os.sync()
+        if bulk_mib:
+            run("mkfs.btrfs", "--quiet", "--nodiscard", "--uuid", bulk_uuid, "--label", "home-stack-nvme",
+                f"{device}p{number + 2}")
     run("sfdisk", "--verify", raw)
 
 
@@ -168,16 +179,59 @@ def bundle_containers(config, archives):
     for app in config["apps"]:
         if not app["enabled"]:
             continue
+        openwisp = app["kind"] == "openwisp"
+        role_archives, versions = {}, []
         for component, reference in image_references(app).items():
             name = deployment_name(app, component)
             archive = archives / (name + ".tar")
-            print(f"Fetching linux/arm64 container: {name}", flush=True)
+            transport = f"docker-archive:{archive}"
+            print(f"Bundling linux/arm64 container: {name}", flush=True)
             run("skopeo", "copy", "--override-os", "linux", "--override-arch", "arm64",
-                "docker://" + reference,
-                f"docker-archive:{archive}:localhost/home-stack-{name}:build")
-            validate_container(json.loads(run("skopeo", "inspect", "--config", f"docker-archive:{archive}")))
+                role_archives.get(reference, "docker://" + reference),
+                f"{transport}:localhost/home-stack-{name}:build")
+            image = json.loads(run("skopeo", "inspect", "--config", transport))
+            validate_container(image)
+            if openwisp and component in OPENWISP_ROLES:
+                role_archives.setdefault(reference, transport)
+                labels = (image.get("config") or {}).get("Labels") or {}
+                versions.append(labels.get("org.opencontainers.image.version"))
             containers[name] = {"reference": reference, "archive_sha256": checksum(archive)}
+        if openwisp:
+            version = openwisp_release_version(versions)
+            print(f"Bundled published OpenWISP {version}", flush=True)
     return containers
+
+
+def check_pxe_fleet_image(config, source):
+    fleet = config["pxe_fleet"]
+    if fleet and fleet["controller_image"] is None and source is None:
+        raise ValueError("PXE Fleet needs --pxe-fleet-image when controller_image is null")
+    if source is not None:
+        if not fleet:
+            raise ValueError("--pxe-fleet-image requires pxe_fleet in the configuration")
+        if not source.is_file():
+            raise ValueError("--pxe-fleet-image requires a regular Docker archive file")
+
+
+def bundle_pxe_fleet(source, archives, *, reference=None):
+    archive = archives / FLEET_ARCHIVE
+
+    def copy_image(transport):
+        run("skopeo", "copy", "--override-os", "linux", "--override-arch", "arm64",
+            transport, f"docker-archive:{archive}:{FLEET_IMAGE}")
+        validate_container(json.loads(run("skopeo", "inspect", "--config", f"docker-archive:{archive}")))
+        return {"reference": FLEET_IMAGE, "archive_sha256": checksum(archive)}
+
+    if reference:
+        try:
+            print(f"Fetching linux/arm64 controller: {reference}", flush=True)
+            return {**copy_image("docker://" + reference), "upstream_reference": reference}
+        except (OSError, ValueError, subprocess.CalledProcessError):
+            if source is None:
+                raise
+            archive.unlink(missing_ok=True)
+            print("Could not fetch the Fleet controller. Using the supplied archive.", file=sys.stderr, flush=True)
+    return copy_image(f"docker-archive:{source.resolve()}")
 
 
 def main():
@@ -190,18 +244,22 @@ def main():
     parser.add_argument("--base-image", type=Path, help="Existing official .raw/.img or .xz image")
     parser.add_argument("--base-url", help="Override the target-specific official image URL")
     parser.add_argument("--base-sha256", help="Pinned SHA-256 of compressed/downloaded input (required for local images)")
+    parser.add_argument("--pxe-fleet-image", type=Path, help="Fallback Linux/ARM64 controller archive from docker save or podman save")
     parser.add_argument("--render-only", type=Path, metavar="DIRECTORY", help="Generate provisioning only; no downloads, Linux, or root required")
     parser.add_argument("--experimental-upstream", action="store_true", help="Use unvalidated upstream Pi image; SSD boot is not guaranteed")
     args = parser.parse_args()
     os.umask(0o077)
     try:
         config = load((args.config_dir / "config.json") if args.config_dir else (args.config or Path("config.json")), args.set)
+        bulk_mib = config["storage"]["nvme_bulk_mib"]
+        bulk_uuid = str(uuid.uuid4()) if bulk_mib else None
         if args.render_only:
             if args.render_only.exists():
                 raise ValueError("Render directory already exists; choose a new directory")
-            render(config, args.render_only)
+            render(config, args.render_only, nvme_uuid=bulk_uuid)
             print(f"Provisioning rendered to {args.render_only}; no disk image was built.")
             return
+        check_pxe_fleet_image(config, args.pxe_fleet_image)
         requirements()
         if sum(bool(v) for v in (args.base_image, args.base_url, args.experimental_upstream)) != 1:
             raise ValueError("Choose --base-image/--base-url with an SSD-validated Pi 5 MicroOS base, or --experimental-upstream for hardware testing; see docs/pi5-boot.md")
@@ -243,18 +301,23 @@ def main():
             with opener(base, "rb") as source, raw.open("xb") as target:
                 shutil.copyfileobj(source, target, 8 * MIB)
             combustion = workspace / "combustion"
-            render(config, combustion)
+            render(config, combustion, nvme_uuid=bulk_uuid)
             archives = workspace / "archives"
             archives.mkdir()
             containers = bundle_containers(config, archives)
-            assemble(raw, combustion, config["image_size_mib"], workspace, archives)
+            if fleet := config["pxe_fleet"]:
+                containers["pxe-fleet.controller"] = bundle_pxe_fleet(
+                    args.pxe_fleet_image, archives, reference=fleet["controller_image"])
+            assemble(raw, combustion, config["image_size_mib"], workspace, archives,
+                     bulk_mib=bulk_mib, bulk_uuid=bulk_uuid)
             image_sum = checksum(raw)
             metadata = workspace / "image.img.json"
             metadata.write_text(json.dumps({
                 "target": "pi5", "platform": "linux/arm64", "base_sha256": actual,
                 "experimental_upstream": args.experimental_upstream,
                 "hardware_validated": False, "containers": containers,
-                "image_sha256": image_sum, "image_size_mib": config["image_size_mib"]}, indent=2) + "\n")
+                "image_sha256": image_sum, "image_size_mib": config["image_size_mib"],
+                "nvme_bulk_mib": bulk_mib}, indent=2) + "\n")
             sums = workspace / "image.img.sha256"
             sums.write_text(f"{image_sum}  {output.name}\n")
             published = []

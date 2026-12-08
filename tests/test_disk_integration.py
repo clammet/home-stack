@@ -9,8 +9,11 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack
+from unittest.mock import patch
 
 from home_stack.build import assemble, loop_device, mounted, run, seed_size_mib, MIB
+from runtime.storage import Storage
 
 
 @unittest.skipUnless(sys.platform == 'linux' and os.geteuid() == 0 and os.getenv('HOME_STACK_DISK_TESTS') == '1', 'requires opt-in Linux root filesystem tests')
@@ -30,7 +33,7 @@ class DiskIntegrationTests(unittest.TestCase):
                     filesystem = os.statvfs(seed)
                     self.assertGreater(filesystem.f_bavail * filesystem.f_frsize, payload)
 
-    def exercise(self, label):
+    def exercise(self, label, bulk_mib=0):
         with tempfile.TemporaryDirectory() as d:
             work = Path(d)
             raw = work / 'fixture.raw'
@@ -57,9 +60,10 @@ class DiskIntegrationTests(unittest.TestCase):
             archives.mkdir()
             (archives / 'pihole.tar').write_bytes(b'container-fixture')
             (archives / 'homeassistant.tar').write_bytes(b'other-fixture')
-            assemble(raw, combustion, 2048, work, archives)
+            bulk_uuid = '9378f495-5133-4df5-9aa9-ef7818a08525' if bulk_mib else None
+            assemble(raw, combustion, 2560, work, archives, bulk_mib=bulk_mib, bulk_uuid=bulk_uuid)
             table = json.loads(run('sfdisk', '--json', raw))['partitiontable']
-            self.assertEqual(len(table['partitions']), 3)
+            self.assertEqual(len(table['partitions']), 4 if bulk_mib else 3)
             with loop_device(raw) as dev:
                 self.assertEqual(run('blkid', '-s', 'UUID', '-o', 'value', f'{dev}p2'), old_uuid)
                 self.assertEqual(run('blkid', '-s', 'LABEL', '-o', 'value', f'{dev}p1'), 'BOOT-TEST')
@@ -70,9 +74,36 @@ class DiskIntegrationTests(unittest.TestCase):
                     self.assertEqual((seed / 'combustion/script').read_text(), '#!/bin/sh\nexit 0\n')
                     self.assertEqual((seed / 'archives/pihole.tar').read_bytes(), b'container-fixture')
                     self.assertFalse((seed / 'combustion/archives').exists())
+                if bulk_mib:
+                    self.assertEqual(run('blkid', '-s', 'UUID', '-o', 'value', f'{dev}p4'), bulk_uuid)
+                    self.assertEqual(table['partitions'][3]['size'] * 512, bulk_mib * MIB)
+                    with mounted(f'{dev}p4', work / 'verify-bulk', 'rw') as bulk:
+                        (bulk / 'sample-media').write_text('bulk file')
 
     def test_gpt(self):
         self.exercise('gpt')
 
     def test_mbr(self):
         self.exercise('dos')
+
+    def test_nvme_bulk_partition_on_gpt_and_mbr(self):
+        for label in ('gpt', 'dos'):
+            with self.subTest(label=label):
+                self.exercise(label, bulk_mib=512)
+
+    def test_btrfs_usb_mirror_passes_host_validation(self):
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            work = Path(tmp)
+            devices = []
+            for number in range(2):
+                disk = work / f'usb{number}.img'
+                with disk.open('wb') as stream:
+                    stream.truncate(512 * MIB)
+                devices.append(stack.enter_context(loop_device(disk)))
+            run('mkfs.btrfs', '-q', '-d', 'raid1', '-m', 'raid1', *devices)
+            fs_uuid = run('blkid', '-s', 'UUID', '-o', 'value', devices[0])
+            run('btrfs', 'device', 'scan', *devices)
+            stack.enter_context(mounted(devices[0], work / 'usb', 'rw'))
+            with patch('runtime.storage.POOL_ROOT', work):
+                storage = Storage({'usb_uuid': fs_uuid}, lambda *args, **kwargs: run(*args))
+                storage.prepare('usb', start=False)

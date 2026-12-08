@@ -1,0 +1,3 @@
+#!/bin/sh
+# The server still needs stream and container information for Direct Play.
+exec /usr/lib/jellyfin-ffmpeg/ffprobe "$@"

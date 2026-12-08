@@ -30,18 +30,31 @@ Both the default configuration and the synthetic configuration directory render 
 
 These checks mock container execution; no live Immich onboarding, upload, processing, database migration or Podman/SELinux acceptance on the Pi has been established. The earlier complete disk-image build predates Immich support. Follow the [Immich acceptance steps](immich.md#storage-and-hardware) before relying on a new installation.
 
-## UniFi support — 29 October 2026
-
-Local validation covers optional UniFi configuration, binary `.unf` resolution and macOS transfer, confined paths and file-size bounds, managed environment values, port collisions and coexistence with OpenCloud, optional guest portal ports, and ARM64 archive inputs. Runtime tests verify exact multipart backup bytes, setup API response parsing, refusal to restore over an existing administrator, restart/readiness checks, private error handling, initial failure cleanup, recovery after power loss during restore submission, and preservation of restored database/UI edits during updates.
-
-The default example, synthetic configuration directory, and an enabled UniFi/OpenCloud configuration with a synthetic backup render successfully. All generated scripts pass `bash -n`, and each rendered standalone controller imports its bundled helpers. The full local suite has 99 tests: 96 pass and the three opt-in Linux disk integration tests are skipped. The existing localhost HTTP test requires socket access outside the restricted execution sandbox.
-
-Container execution and restoration are simulated. No local Docker daemon was running, and no real UniFi backup, device migration, Pi/MicroOS deployment or live update/rollback was tested. The earlier complete image build predates UniFi support. The internal setup API and selected image's embedded MongoDB/restart contract require commissioning with a compatible image and a real backup, as described in [UniFi validation](unifi.md#updates-and-validation).
-
 ## OpenCloud replacement — 1 November 2026
 
-OpenCloud replaces the Seafile preset, dependencies, runtime, examples and tests. The official production image's manifest includes Linux/ARM64. Local validation covers configuration and secret transfer, HTTPS origins, direct/reverse-proxy TLS settings, managed environment values, port collisions and UniFi coexistence, and one ARM64 archive input. Runtime tests exercise explicit initialization with private credentials, stable credentials across retries, UID/GID ownership setup, preservation of both persistent mounts, missing-data refusal, persisted URL/issuer checks, and configuration/file/credential recovery after failed or interrupted updates. Updates do not rerun initialization.
+OpenCloud replaces the Seafile preset, dependencies, runtime, examples and tests. The official production image's manifest includes Linux/ARM64. Local validation covers configuration and secret transfer, HTTPS origins, direct/reverse-proxy TLS settings, managed environment values, port collisions, and one ARM64 archive input. Runtime tests exercise explicit initialization with private credentials, stable credentials across retries, UID/GID ownership setup, preservation of both persistent mounts, missing-data refusal, persisted URL/issuer checks, and configuration/file/credential recovery after failed or interrupted updates. Updates do not rerun initialization.
 
-The default example, synthetic configuration directory, and a configuration enabling both UniFi and OpenCloud render successfully. Generated shell scripts pass `bash -n`, and the standalone rendered controllers import their helpers. The full local suite has 99 tests: 96 pass and the three opt-in Linux disk integration tests are skipped. The localhost HTTP test needs socket access outside the restricted execution sandbox.
 
 No Docker daemon is running locally. Container execution is simulated, so live OpenCloud first login, file transfers, desktop sync, reverse proxy routing, Podman/SELinux behavior and real update/rollback on the Pi remain unverified. The earlier complete image build predates OpenCloud. Follow the [OpenCloud acceptance steps](opencloud.md#storage-and-acceptance) on the target. Existing Seafile data is neither migrated nor deleted by this repository change.
+
+## PXE Fleet and thermostat support — 6 December 2026
+
+Both upstream parsers accepted Home Stack's generated configuration. The ARM64 Linux VM built the real Fleet controller image, converted it to the bundled Docker archive and loaded it through the generated Quadlet. The test fetched a file over TFTP, connected to the NFS and control listeners before and after restart, confirmed the Pi 2 registration, and verified that rerunning provisioning preserved the private thermostat configuration with UID/GID 2235 and mode 0600.
+
+All 68 Fleet tests and all nine thermostat tests passed. Home Stack passed 102 tests in Linux, including all three disk assembly tests. The macOS-only test was skipped there and passed in the separate macOS run. The thermostat Debian package built successfully, and the daemon passed a local MQTT integration test against simulated USB telemetry.
+
+Physical acceptance still covers Pi 5 MicroOS/NVMe boot with SELinux enforcing, Pi 2 boot from the prepared SD card, package installation from the deployment's signed APT repository, Home Assistant discovery, and ESP32-C3 calibration and valve behavior. [Commissioning steps](pxe-fleet.md#commission-the-deployment)
+
+## Alpine RAM thermostat
+
+The Linux VM built the ARMv7 Alpine root using the Raspberry Pi v7 kernel and
+generated a matching initramfs and SD update payload. The root was about 42 MiB
+compressed and the initramfs about 18 MiB. The Home Stack, Fleet, and thermostat
+suites passed. A Linux mount-namespace test downloaded and verified the real
+SquashFS over HTTPS, started the ARMv7 thermostat with simulated serial
+telemetry, synchronized an MQTT setpoint, and continued issuing valve targets
+with Fleet HTTPS and MQTT stopped.
+
+The Pi 2 emulator reached early Linux startup and stalled at emulated USB
+networking. Physical SD boot, tryboot and valve commissioning remain acceptance
+checks.

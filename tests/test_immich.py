@@ -272,6 +272,27 @@ class ImmichDeploymentTests(unittest.TestCase):
             self.assertIn(self.old[component], args)
             self.assertIn('--restart=always', args)
 
+    def test_immich_bulk_pool_moves_media_but_leaves_database_in_its_generation(self):
+        self.app.app['bulk_pool'] = 'nvme'
+        app = controller.ImmichApp(self.config, self.app.app, self.root)
+        app.storage.identities['nvme'] = 'fixture-uuid'
+        pool = (self.root / 'nvme').resolve()
+        pool.mkdir()
+        generation = {'image': self.old, 'data': 'gen-' + 'a' * 32, 'bulk_uuid': 'fixture-uuid'}
+        directory = app.data(generation)
+        directory.mkdir()
+        with (patch.object(app.storage, 'path', return_value=pool),
+              patch.object(app, 'inspect', return_value=None),
+              patch.object(controller, 'command') as command):
+            app.prepare_bulk_root()
+            bulk = app.bulk_data(generation)
+            bulk.mkdir()
+            app.seed(directory)
+            app.start(generation)
+        runs = [call.args for call in command.call_args_list if call.args[0] == 'systemd-run']
+        self.assertIn(f'{bulk}:/data:Z', runs[-1])
+        self.assertIn(f'{directory / "postgres"}:/var/lib/postgresql/data:Z', runs[0])
+
     def test_health_checks_do_not_require_an_account_and_detect_dependency_failure(self):
         app = controller.ImmichApp(self.config, self.app.app, self.root)
         def command(*args, **kwargs):

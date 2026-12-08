@@ -14,7 +14,7 @@ import tarfile
 import tempfile
 import uuid
 
-from .build import checksum
+from .build import check_pxe_fleet_image, checksum
 from .config import load
 
 REPO = Path(__file__).resolve().parents[1]
@@ -67,6 +67,17 @@ def publish(staging, output):
         for destination in published:
             destination.unlink()
         raise
+
+
+def transfer_image(vm, workspace, staging):
+    # Preserve holes in large raw images across the guest/host boundary.
+    with subprocess.Popen(["limactl", "shell", "--workdir", workspace, vm, "tar", "--sparse",
+                           "--format=pax", "-cf", "-", "-C", "dist",
+                           "image.img", "image.img.sha256", "image.img.json"], stdout=subprocess.PIPE) as archive:
+        with archive.stdout:
+            subprocess.run(["tar", "-xpf", "-", "-C", str(staging)], stdin=archive.stdout, check=True)
+        if archive.wait():
+            raise subprocess.CalledProcessError(archive.returncode, archive.args)
 
 
 @contextmanager
@@ -133,14 +144,16 @@ def build(args, config):
             command.extend(("--base-url", args.base_url))
         if args.base_sha256:
             command.extend(("--base-sha256", args.base_sha256))
+        if args.pxe_fleet_image:
+            run("limactl", "copy", args.pxe_fleet_image.resolve(), f"{args.vm_name}:{workspace}/pxe-fleet-image.tar")
+            command.extend(("--pxe-fleet-image", "pxe-fleet-image.tar"))
         run("limactl", "shell", "--workdir", workspace, args.vm_name, *command)
         uid = guest(args.vm_name, "id", "-u", capture=True)
         gid = guest(args.vm_name, "id", "-g", capture=True)
         guest(args.vm_name, "sudo", "chown", "-R", f"{uid}:{gid}", f"{workspace}/dist")
         with tempfile.TemporaryDirectory(prefix=".home-stack-transfer-", dir=args.output.parent) as tmp:
             staging = Path(tmp)
-            for suffix in (".img", ".img.sha256", ".img.json"):
-                run("limactl", "copy", f"{args.vm_name}:{workspace}/dist/image{suffix}", staging)
+            transfer_image(args.vm_name, workspace, staging)
             publish(staging, args.output)
         print(f"Built {args.output}", flush=True)
 
@@ -162,6 +175,7 @@ def main():
     parser.add_argument("--base-image", type=Path)
     parser.add_argument("--base-url")
     parser.add_argument("--base-sha256")
+    parser.add_argument("--pxe-fleet-image", type=Path, help="Fallback Linux/ARM64 controller archive from docker save or podman save")
     parser.add_argument("--experimental-upstream", action="store_true")
     parser.add_argument("--vm-name", help="Name for the temporary VM (default: a unique home-stack-build name); existing names are refused")
     parser.add_argument("--cpus", type=positive, default=4, help="CPUs for a new VM (default: 4)")
@@ -174,6 +188,7 @@ def main():
         config = None if args.check_vm else load((args.config_dir / "config.json") if args.config_dir else (args.config or REPO / "config.json"), args.set)
         args.output = args.output.absolute()
         if not args.check_vm:
+            check_pxe_fleet_image(config, args.pxe_fleet_image)
             if sum(bool(v) for v in (args.base_image, args.base_url, args.experimental_upstream)) != 1:
                 raise ValueError("Choose a pinned --base-image/--base-url or --experimental-upstream")
             if (args.base_image or args.base_url) and not args.base_sha256:
