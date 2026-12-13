@@ -8,7 +8,7 @@ python3 build-macos.py --config-dir ../my-private-appliance \
   --base-image downloads/qualified-base.raw.xz --base-sha256 '<trusted checksum>'
 ```
 
-`--config` remains supported for an individual JSON file. It is mutually exclusive with `--config-dir`. Paths in the JSON are relative to the configuration directory, never to the public source checkout. The same resolved inputs are transferred to the temporary Linux VM on macOS; the private checkout is not mounted in the VM.
+Paths in the JSON are relative to the configuration directory passed to `--config-dir`. On macOS, the builder transfers only the resolved inputs to the temporary Linux VM.
 
 ## Layout
 
@@ -61,7 +61,7 @@ For a `homeassistant` app, `setup` names a version-1 manifest. The controller ru
 The manifest supports:
 
 - `preferences`: initial frontend user preferences, such as advanced-mode and language display settings, applied once.
-- `owner`: new owner's `name`, `username`, `language`, and a private `password` reference. No old authentication database is imported.
+- `owner`: new owner's `name`, `username`, `language`, and a private `password` reference.
 - `integrations`: stable `key`, integration `domain`, optional `match_device`, and `steps`, a mapping from HA configuration-flow step IDs to submissions. Optional `options_steps` initializes integration options.
 - `floors` and `areas`: each has a stable local `key` and `name`, plus native registry settings such as `icon`, `level`, or `floor_id`.
 - `devices`: match an `identifier` or `connection` pair, or a configured integration `entry` key, then set optional `name` and `area`. `required` defaults to true.
@@ -79,9 +79,9 @@ The initializer checkpoints authentication, successful entries, in-progress flow
 
 The normal five-minute reconciliation timer retries unfinished work. To retry immediately after pairing, run `systemctl start home-stack.service`. `controller.py status` includes each application's sanitized `setup` progress, pending items and error codes. Pending pairing is a waiting state; initialization errors are durable faults and use the existing notification system. Runtime HA availability checks remain separate from commissioning completeness.
 
-Already-configured integrations are reused. Existing radio entries are never reset by retries. For a genuinely new radio entry, the submitted network-formation choice is applied, so choose it deliberately. Physical device reset/joining remains a commissioning task; no database, old registry or network-backup migration is performed.
+Retries reuse integrations created during onboarding or a previous setup attempt, including radio entries. When initializing a radio for the first time, the initializer submits the network-formation choice from the manifest. Physical device reset and joining remain commissioning tasks.
 
-YAML remains the source of truth for YAML-defined settings and dashboards; some of these are read-only in HA's visual editor. API-created settings remain native HA settings. After initial successful application, the initializer preserves later UI changes rather than continually reconciling them back to the original manifest. Changing a seed/manifest for a later deployment is an explicit configuration change, not an automatic migration or a reason to reformat a running appliance.
+YAML remains the source of truth for YAML-defined settings and dashboards, some of which are read-only in HA's visual editor. API-created settings remain native HA settings. After setup completes, the initializer preserves later UI changes.
 
 ## Mosquitto preset
 

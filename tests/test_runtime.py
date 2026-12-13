@@ -11,8 +11,6 @@ from unittest.mock import patch
 from home_stack.config import load
 from runtime import controller as runtime
 
-EXAMPLE = Path(__file__).resolve().parents[1] / 'config.example.json'
-
 
 class PowerLoss(BaseException):
     pass
@@ -60,7 +58,13 @@ class DeploymentTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.config = load(EXAMPLE)
+        apps = [
+            {'name': 'pihole', 'kind': 'pihole', 'settings': {'admin_password': 'synthetic-test-password'}},
+            {'name': 'homeassistant', 'kind': 'homeassistant'},
+            {'name': 'immich', 'kind': 'immich'},
+            {'name': 'opencloud', 'kind': 'opencloud'},
+        ]
+        self.config = load(overrides=('apps=' + json.dumps(apps),))
         self.app = FakeApp(self.config, self.config['apps'][0], self.root)
         self.command = patch.object(runtime, 'command', side_effect=fake_command)
         self.command.start()
@@ -82,8 +86,18 @@ class DeploymentTests(unittest.TestCase):
         self.app.deploy('old')
         old = copy.deepcopy(self.app.state['active'])
         self.app.unhealthy = {'new'}
-        with self.assertRaises(RuntimeError):
-            self.app.deploy('new')
+        def simulate_image_cleanup(*args, **kwargs):
+            if args[:2] == ('podman', 'image'):
+                return 0
+            return fake_command(*args, **kwargs)
+
+        with patch.object(runtime, 'command', side_effect=simulate_image_cleanup) as command:
+            with self.assertRaises(RuntimeError):
+                self.app.deploy('new')
+            self.app.cleanup()
+            removals = [call.args[3] for call in command.call_args_list
+                        if call.args[:3] == ('podman', 'image', 'rm')]
+            self.assertEqual(removals, ['new'])
         self.assertEqual(self.app.state['active'], old)
         self.assertEqual((self.app.data(old) / 'database').read_text(), 'old')
         self.assertTrue(self.app.cooldown('new'))

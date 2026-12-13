@@ -1,6 +1,7 @@
 import base64
 import json
 from pathlib import Path
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -36,12 +37,17 @@ class DirectoryTests(unittest.TestCase):
         encoded = config["apps"][1]["seed"]["files"]["configuration.yaml"]
         self.assertEqual(base64.b64decode(encoded), b"default_config:\n")
         # The transferred config is self-contained and needs no access to its source repo.
-        path = self.root / "resolved.json"
-        path.write_text(json.dumps(config))
-        (self.root / "secrets" / "admin.secret").unlink()
-        self.assertEqual(load(path), config)
+        workspace = self.root / "guest"
+        workspace.mkdir()
+        archive_path = self.root / "source.tar"
+        source_archive(archive_path, config)
+        config_path = workspace / "config.json"
+        with tarfile.open(archive_path) as archive, archive.extractfile("config.json") as transferred:
+            config_path.write_bytes(transferred.read())
+        guest_config = load(config_path)
+        self.assertEqual(guest_config, config)
         rendered = self.root / "render"
-        render(config, rendered)
+        render(guest_config, rendered)
         self.assertTrue((rendered / "payload" / "ha_setup.py").is_file())
 
     def test_setup_manifest_resolves_secrets_and_rejects_bad_version(self):
@@ -74,7 +80,7 @@ class DirectoryTests(unittest.TestCase):
         (self.root / "seed" / "linked").unlink()
         for name in ("zigbee.db", "home-assistant_v2.db", ".storage"):
             path = self.root / "seed" / name
-            path.write_text("not migrated")
+            path.write_text("synthetic state")
             with self.subTest(name=name), self.assertRaises(ValueError):
                 self.parse()
             path.unlink()
@@ -88,7 +94,7 @@ class DirectoryTests(unittest.TestCase):
         self.assertEqual((directory / "configuration.yaml").read_text(), "default_config:\n")
         self.assertTrue((directory / "automations.yaml").is_file())
 
-    def test_existing_short_mqtt_credential_is_preserved(self):
+    def test_mqtt_preserves_configured_password(self):
         self.raw["apps"] = [{"name": "broker", "kind": "mosquitto", "settings": {
             "users": [{"username": "example", "password": "short"}]}}]
         self.assertEqual(self.parse()["apps"][0]["settings"]["users"][0]["password"], "short")

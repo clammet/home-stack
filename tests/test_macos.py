@@ -8,7 +8,7 @@ import unittest
 from home_stack.config import load
 from home_stack.macos import publish, source_archive
 
-EXAMPLE = Path(__file__).resolve().parents[1] / 'config.example.json'
+EXAMPLE = Path(__file__).resolve().parents[1] / 'examples/configuration/config.json'
 
 
 class MacTransferTests(unittest.TestCase):

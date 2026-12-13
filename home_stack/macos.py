@@ -35,7 +35,7 @@ def guest(vm, *args, capture=False):
 def source_archive(path, config):
     """Copy only builder inputs, never the checkout's images or private files."""
     with tarfile.open(path, "w") as archive:
-        for name in ("build.py", "config.example.json", "home_stack", "runtime", "scripts", "tests"):
+        for name in ("build.py", "home_stack", "runtime", "scripts", "tests"):
             archive.add(REPO / name, arcname=name,
                         filter=lambda member: None if "__pycache__" in Path(member.name).parts
                         or member.name.endswith((".pyc", ".pyo")) else member)
@@ -132,7 +132,7 @@ def build(args, config):
                 "HOME_STACK_DISK_TESTS=1", "python3", "-m", "unittest", "discover", "-s", "tests",
                 "-p", "test_disk_integration.py", "-v")
             return
-        command = ["sudo", "python3", "build.py", "--config", "config.json",
+        command = ["sudo", "python3", "build.py", "--config-dir", ".",
                    "--output", "dist/image.img"]
         if args.base_image:
             base_name = "base.raw.xz" if args.base_image.suffix == ".xz" else "base.raw"
@@ -166,10 +166,9 @@ def positive(value):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    inputs = parser.add_mutually_exclusive_group()
-    inputs.add_argument("--config", type=Path)
-    inputs.add_argument("--config-dir", type=Path, help="Configuration directory containing config.json, seeds, and private secret references")
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--config-dir", type=Path,
+                        help="Configuration directory containing config.json, seeds, and private secret references")
     parser.add_argument("--set", action="append", default=[], metavar="KEY=JSON")
     parser.add_argument("--output", type=Path, default=REPO / "dist/home-stack-pi5.img")
     parser.add_argument("--base-image", type=Path)
@@ -183,9 +182,11 @@ def main():
     parser.add_argument("--disk", type=positive, default=100, help="Disk in GiB for a new VM (default: 100)")
     parser.add_argument("--check-vm", action="store_true", help="Run Linux disk integration tests instead of building an image; no config needed")
     args = parser.parse_args()
+    if not args.check_vm and args.config_dir is None:
+        parser.error("--config-dir is required to build an image")
     os.umask(0o077)
     try:
-        config = None if args.check_vm else load((args.config_dir / "config.json") if args.config_dir else (args.config or REPO / "config.json"), args.set)
+        config = None if args.check_vm else load(args.config_dir / "config.json", args.set)
         args.output = args.output.absolute()
         if not args.check_vm:
             check_pxe_fleet_image(config, args.pxe_fleet_image)

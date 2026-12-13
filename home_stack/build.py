@@ -235,10 +235,9 @@ def bundle_pxe_fleet(source, archives, *, reference=None):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    inputs = parser.add_mutually_exclusive_group()
-    inputs.add_argument("--config", type=Path)
-    inputs.add_argument("--config-dir", type=Path, help="Configuration directory containing config.json, seeds, and private secret references")
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--config-dir", type=Path, required=True,
+                        help="Configuration directory containing config.json, seeds, and private secret references")
     parser.add_argument("--set", action="append", default=[], metavar="KEY=JSON", help="Override a dotted config key with a JSON value")
     parser.add_argument("--output", type=Path, default=Path("dist/home-stack-pi5.img"))
     parser.add_argument("--base-image", type=Path, help="Existing official .raw/.img or .xz image")
@@ -250,7 +249,7 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     try:
-        config = load((args.config_dir / "config.json") if args.config_dir else (args.config or Path("config.json")), args.set)
+        config = load(args.config_dir / "config.json", args.set)
         bulk_mib = config["storage"]["nvme_bulk_mib"]
         bulk_uuid = str(uuid.uuid4()) if bulk_mib else None
         if args.render_only:

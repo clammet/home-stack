@@ -1,6 +1,6 @@
 # OpenCloud
 
-The default configuration enables OpenCloud. Add it to an existing private configuration with:
+The default configuration enables OpenCloud. To enable it in a custom app list, add:
 
 ```json
 {
@@ -82,5 +82,3 @@ The moving production tag can introduce migrations or future changes requiring c
 Both configuration and data are stored on SSD inside the same managed generation, including embedded identity data, storage metadata and files. Allow room for uploaded data, images and rollback generations when selecting `image_size_mib`; the default image remains 32 GiB. Back up both persistent directories together from a stopped service, along with private environment/credentials. Copying uploaded files alone is not a complete restore.
 
 Local tests simulate container execution. The upstream production image manifest was checked for Linux/ARM64 support, but live first login, upload/download, desktop sync, reboot persistence, Podman/SELinux permissions and a real image update/rollback still need acceptance on the Pi. Verify the canonical URL from both clients and inside the container, including reverse proxy routing if used.
-
-Seafile support has been removed. Existing private configurations must replace its app entry with `kind: "opencloud"` and OpenCloud settings before building. Use a new application name for an existing installation: Seafile generations and databases cannot be reused as OpenCloud data. Export and transfer any files deliberately; this change neither migrates nor deletes previously deployed data. Reflashing an SSD overwrites its application data, so back up before rebuilding it.

@@ -9,7 +9,7 @@ Raspberry Pi documents [HTTP boot](https://www.raspberrypi.com/documentation/com
 1. Qualify MicroOS NVMe boot using [the device checklist](pi5-boot.md).
 2. Start the local server below, or host the personalized `.img`/`.img.xz` and catalogue on a private HTTPS server reachable by the Pi. Keep the image private: it contains credentials and initial configuration.
 3. Start Network Install using an up-to-date Pi 5 EEPROM, Ethernet, keyboard and display; choose the custom catalogue, image and NVMe destination in Imager. The write is destructive and needs an explicit destination selection.
-4. Reboot from NVMe; Combustion configures the appliance and starts the bundled containers. Initial Home Assistant account/integration setup remains interactive.
+4. Reboot from NVMe. Combustion configures the appliance and starts the bundled containers. Home Assistant uses the setup manifest if configured. Otherwise, complete its onboarding in the browser.
 
 This provides an SD-free install with a guided initial write. It is not a fully unattended bare-metal installer.
 
@@ -23,7 +23,7 @@ Run this from the checkout on the Mac with Python 3.9+:
 python3 serve-image.py dist/home-stack-pi5.img
 ```
 
-For the already-built experimental validation artifact, use `dist/home-stack-pi5-experimental.img` instead. It is a test image with a generated password in `build/validation.json`, no SSH key, and the earlier explicit `eth0` setting; build with your own current config for deployment.
+Serve the image built with your commissioning configuration. [Build instructions](../README.md#build)
 
 The script determines the Mac's LAN IPv4 address, hashes the image, and prints a catalogue URL and a desktop Imager command. With VPNs or multiple network interfaces, choose the interface address and port explicitly:
 

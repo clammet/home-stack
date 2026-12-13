@@ -10,7 +10,7 @@ Use [the 512 GB storage example](../examples/configuration/storage-512gb.example
 
 The image size in the example is 488,000 MiB (511,705,088,000 bytes). Check the NVMe's actual byte capacity before writing the image. Boot and the archive seed take part of the system allocation. The builder preserves the base boot layout and formats the NVMe bulk partition inside the raw image. Bases using MBR need two free primary partition slots. The raw image is sparse, but hashing and flashing still process its full logical size. The Pi 5 still needs a [MicroOS base qualified for NVMe boot](pi5-boot.md).
 
-`storage.nvme_bulk_mib` selects the bulk partition size within `image_size_mib`. Omitting it keeps the existing single-data-filesystem layout. `storage.usb_uuid` can be used independently of the NVMe split.
+`storage.nvme_bulk_mib` selects the bulk partition size within `image_size_mib`. Without a bulk partition, the image uses one data filesystem on NVMe. `storage.usb_uuid` works with either NVMe layout.
 
 ## Commission the USB mirror once
 
@@ -68,4 +68,4 @@ Set `settings.transmission` on the Jellyfin app to the name of an enabled Transm
 {"name": "jellyfin", "kind": "jellyfin", "settings": {"media": {"nvme": "media"}, "transmission": "transmission"}}
 ```
 
-Home Stack creates a **Transmission Downloads** library at `/media/transmission` on the first Jellyfin installation. It enables real-time monitoring and mounts the active Transmission generation's completed directory read-only. For an existing Jellyfin installation, add `/media/transmission` in the Jellyfin dashboard. The separate `/media/nvme` mount is available for regular media libraries. When Transmission commits a new generation, Home Stack recreates Jellyfin with the new source at the same in-container path. [Jellyfin libraries](https://jellyfin.org/docs/general/server/libraries/)
+Home Stack creates a **Transmission Downloads** library at `/media/transmission` when Jellyfin first starts with the Transmission source configured. It enables real-time monitoring and mounts the active Transmission generation's completed directory read-only. The separate `/media/nvme` mount is available for regular media libraries. When Transmission commits a new generation, Home Stack recreates Jellyfin with the new source at the same in-container path. [Jellyfin libraries](https://jellyfin.org/docs/general/server/libraries/)

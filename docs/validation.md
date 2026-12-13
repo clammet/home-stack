@@ -30,12 +30,11 @@ Both the default configuration and the synthetic configuration directory render 
 
 These checks mock container execution; no live Immich onboarding, upload, processing, database migration or Podman/SELinux acceptance on the Pi has been established. The earlier complete disk-image build predates Immich support. Follow the [Immich acceptance steps](immich.md#storage-and-hardware) before relying on a new installation.
 
-## OpenCloud replacement — 1 November 2026
+## OpenCloud support — 1 November 2026
 
-OpenCloud replaces the Seafile preset, dependencies, runtime, examples and tests. The official production image's manifest includes Linux/ARM64. Local validation covers configuration and secret transfer, HTTPS origins, direct/reverse-proxy TLS settings, managed environment values, port collisions, and one ARM64 archive input. Runtime tests exercise explicit initialization with private credentials, stable credentials across retries, UID/GID ownership setup, preservation of both persistent mounts, missing-data refusal, persisted URL/issuer checks, and configuration/file/credential recovery after failed or interrupted updates. Updates do not rerun initialization.
+The official production image's manifest includes Linux/ARM64. Local validation covers configuration and secret transfer, HTTPS origins, direct/reverse-proxy TLS settings, managed environment values, port collisions, and one ARM64 archive input. Runtime tests exercise explicit initialization with private credentials, stable credentials across retries, UID/GID ownership setup, preservation of both persistent mounts, missing-data refusal, persisted URL/issuer checks, and configuration/file/credential recovery after failed or interrupted updates. Updates do not rerun initialization.
 
-
-No Docker daemon is running locally. Container execution is simulated, so live OpenCloud first login, file transfers, desktop sync, reverse proxy routing, Podman/SELinux behavior and real update/rollback on the Pi remain unverified. The earlier complete image build predates OpenCloud. Follow the [OpenCloud acceptance steps](opencloud.md#storage-and-acceptance) on the target. Existing Seafile data is neither migrated nor deleted by this repository change.
+No Docker daemon was running locally. Container execution was simulated. Live OpenCloud first login, file transfers, desktop sync, reverse proxy routing, Podman/SELinux behavior and real update/rollback on the Pi remain unverified. The earlier complete image build predates OpenCloud. Follow the [OpenCloud acceptance steps](opencloud.md#storage-and-acceptance) on the target.
 
 ## PXE Fleet and thermostat support — 6 December 2026
 
@@ -43,7 +42,7 @@ Both upstream parsers accepted Home Stack's generated configuration. The ARM64 L
 
 All 68 Fleet tests and all nine thermostat tests passed. Home Stack passed 102 tests in Linux, including all three disk assembly tests. The macOS-only test was skipped there and passed in the separate macOS run. The thermostat Debian package built successfully, and the daemon passed a local MQTT integration test against simulated USB telemetry.
 
-Physical acceptance still covers Pi 5 MicroOS/NVMe boot with SELinux enforcing, Pi 2 boot from the prepared SD card, package installation from the deployment's signed APT repository, Home Assistant discovery, and ESP32-C3 calibration and valve behavior. [Commissioning steps](pxe-fleet.md#commission-the-deployment)
+Physical acceptance still covers Pi 5 MicroOS/NVMe boot with SELinux enforcing, Pi 2 boot from the prepared SD card, thermostat bundle startup, Home Assistant discovery, and ESP32-C3 calibration and valve behavior. [Commissioning steps](pxe-fleet.md#commission-the-deployment)
 
 ## Alpine RAM thermostat
 

@@ -2,25 +2,25 @@
 
 Build an ARM64 openSUSE MicroOS appliance for a Raspberry Pi 5 with an NVMe HAT. JSON selects the initial containers; the default configuration deploys Home Assistant Container, Pi-hole, Immich and OpenCloud. Optional services include Jellyfin, OpenWISP, Transmission, Mosquitto, generic containers, and a PXE Fleet controller with Pi 2 MQTT thermostat provisioning. The OS, container storage and app state live on NVMe. Bulk data can use a dedicated NVMe partition or a USB mirror. OS and container updates run unattended, with health checks, application data rollback, and optional problem notifications.
 
-**Status: experimental.** A complete image build and the automated tests pass. The supplied September 2026 openSUSE hardware documentation still lists SD-only boot; the stock MicroOS image must not be treated as NVMe-ready. Your working HAOS NVMe installation establishes the hardware/EEPROM path, but uses a different OS boot chain. See [Pi 5 boot support](docs/pi5-boot.md). This repository does not yet supply a hardware-qualified NVMe base image.
+**Status: experimental.** A full build succeeded for an earlier experimental image. Commissioning the current stack requires a Pi 5/NVMe-qualified MicroOS base and a first-boot hardware check. See [Pi 5 boot support](docs/pi5-boot.md) and the [validation record](docs/validation.md).
 
 ## Build
 
-Python 3.9+ is required. For a private configuration directory, start with `examples/configuration/` and build with `--config-dir ../my-private-appliance`. The directory holds JSON, application seed files and explicitly referenced secret files; it is never copied wholesale. See [configuration directories and HA initialization](docs/configuration-directory.md).
-
-The legacy single-file configuration also remains supported. Start with:
+Use Python 3.9 or newer and copy the example into a new private directory.
 
 ```sh
-cp config.example.json config.json
-chmod 600 config.json
+(
+  umask 077
+  cp -R examples/configuration ../my-private-appliance
+)
 ```
 
-Replace the example Pi-hole password. Add your SSH public key for recovery access and, optionally, an HTTPS webhook for fault notifications. Use a router DHCP reservation, or configure a static IPv4 address and gateway. The host's DNS servers must remain independent of this Pi-hole instance. Wired Ethernet is the initial supported network configuration.
+Replace the placeholder credentials referenced by your configuration. Customize the Home Assistant setup manifest or remove the app's `setup` field for manual onboarding. Add your SSH public key for recovery access and, optionally, an HTTPS webhook for fault notifications. Use a router DHCP reservation, or configure a static IPv4 address and gateway. The host's DNS servers must remain independent of this Pi-hole instance. Wired Ethernet is the initial supported network configuration. See [configuration directories and HA initialization](docs/configuration-directory.md).
 
 On macOS, install Lima (`brew install lima`), then build with a MicroOS Raspberry Pi base that has been validated on your exact Pi 5/NVMe combination:
 
 ```sh
-python3 build-macos.py --config config.json \
+python3 build-macos.py --config-dir ../my-private-appliance \
   --base-image downloads/microos-pi5-nvme.raw.xz \
   --base-sha256 '<trusted SHA-256 of the compressed input>'
 ```
@@ -30,14 +30,14 @@ The wrapper creates a temporary Linux VM, copies only build inputs, verifies the
 For testing the moving upstream Raspberry Pi base, explicitly opt into its unvalidated boot status:
 
 ```sh
-python3 build-macos.py --config config.json --experimental-upstream
+python3 build-macos.py --config-dir ../my-private-appliance --experimental-upstream
 ```
 
 On Linux, use root with these tools installed (Debian/Ubuntu package names):
 
 ```sh
 sudo apt-get install python3 tzdata skopeo util-linux fdisk udev btrfs-progs e2fsprogs systemd
-sudo python3 build.py --config config.json \
+sudo python3 build.py --config-dir ../my-private-appliance \
   --base-image downloads/microos-pi5-nvme.raw.xz \
   --base-sha256 '<trusted SHA-256 of the compressed input>'
 ```
@@ -68,7 +68,7 @@ After verifying DNS, configure your router to advertise the Pi as the clients' D
 
 ## Configuration
 
-`config.example.json` contains the initial configuration. Unknown keys, malformed types, multiline environment values, duplicate app names, and known host port collisions are rejected. Defaults fill omitted settings. `--set 'updates.os_calendar=null'` overrides dotted object keys; replace the `apps` array as a whole to override applications.
+The builder reads `config.json` from the directory passed to `--config-dir`. Unknown keys, malformed types, multiline environment values, duplicate app names, and known host port collisions are rejected. Defaults fill omitted settings. `--set 'updates.os_calendar=null'` overrides dotted object keys. Replace the `apps` array as a whole to override applications.
 
 | Setting | Behaviour |
 | --- | --- |
@@ -170,7 +170,7 @@ The server prints the repository URL, supports resumed downloads and exposes no 
 ## Validation
 
 ```sh
-python3 build.py --config config.example.json --render-only build/preview
+python3 build.py --config-dir examples/configuration --render-only build/preview
 python3 -m unittest discover -s tests -v
 python3 build-macos.py --check-vm
 ```

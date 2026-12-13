@@ -7,10 +7,16 @@ import unittest
 from home_stack.config import load
 from home_stack.provision import environment
 
-EXAMPLE = Path(__file__).resolve().parents[1] / 'config.example.json'
+EXAMPLE = Path(__file__).resolve().parents[1] / 'examples/configuration/config.json'
 
 
 class ConfigurationTests(unittest.TestCase):
+    def setUp(self):
+        self.raw = {'apps': [
+            {'name': 'dns', 'kind': 'pihole', 'settings': {'admin_password': 'synthetic-test-password'}},
+            {'name': 'assistant', 'kind': 'homeassistant'},
+        ], 'network': {}, 'notifications': {}, 'updates': {}}
+
     def parse(self, config):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'config.json'
@@ -18,7 +24,7 @@ class ConfigurationTests(unittest.TestCase):
             return load(path)
 
     def test_defaults_and_literal_secrets(self):
-        raw = json.loads(EXAMPLE.read_text())
+        raw = self.raw
         password = 'literal-$HOME-`test`-"-password'
         raw['apps'][0]['settings']['admin_password'] = password
         c = self.parse(raw)
@@ -34,7 +40,7 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(self.parse(raw)['network']['interface'], 'end0')
 
     def test_rejects_invalid_configuration(self):
-        raw = json.loads(EXAMPLE.read_text())
+        raw = self.raw
         mutations = [
             lambda c: c.update(typo=True),
             lambda c: c.update(image_size_mib=True),
@@ -63,7 +69,7 @@ class ConfigurationTests(unittest.TestCase):
                     self.parse(config)
 
     def test_pihole_dns_settings_reach_container(self):
-        raw = json.loads(EXAMPLE.read_text())
+        raw = self.raw
         raw['apps'][0]['settings'].update(dnssec=True, domain_needed=True,
                                           cache_optimizer=30, web_session_timeout=900)
         c = self.parse(raw)
@@ -82,13 +88,13 @@ class ConfigurationTests(unittest.TestCase):
                            ('cache_optimizer', 86401), ('web_session_timeout', False),
                            ('web_session_timeout', 0), ('web_session_timeout', 31536001)]:
             with self.subTest(key=key, value=value):
-                raw = json.loads(EXAMPLE.read_text())
+                raw = copy.deepcopy(self.raw)
                 raw['apps'][0]['settings'][key] = value
                 with self.assertRaises(ValueError):
                     self.parse(raw)
 
     def test_generic_app_and_overrides(self):
-        raw = json.loads(EXAMPLE.read_text())
+        raw = self.raw
         raw['apps'].append({'name': 'example', 'kind': 'container', 'image': 'ghcr.io/example/service:stable',
                             'environment': {'MODE': 'safe'}, 'ports': ['8088:80/tcp'],
                             'health': {'kind': 'http', 'url': 'http://127.0.0.1:8088/'}})

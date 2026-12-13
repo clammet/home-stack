@@ -1,6 +1,6 @@
 # Immich
 
-The default configuration enables Immich with normal first-run onboarding and automatic stable-release updates. Add this entry to an existing private configuration's `apps` array if needed:
+The default configuration enables Immich with normal first-run onboarding and automatic stable-release updates. To enable it in a custom app list, add:
 
 ```json
 {
@@ -12,7 +12,7 @@ The default configuration enables Immich with normal first-run onboarding and au
 }
 ```
 
-Build and install the appliance as described in the main README, then open `http://<pi-address>:2283/` to create the administrator and finish onboarding. No administrator is created automatically, and no old accounts, photos or database are imported. With `config_file` left as `null`, Immich's web UI manages its settings.
+Build and install the appliance as described in the main README, then open `http://<pi-address>:2283/` to create the administrator and finish onboarding. With `config_file` left as `null`, Immich's web UI manages its settings.
 
 ## Deployment
 

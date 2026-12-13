@@ -208,7 +208,7 @@ class App:
     def check_placement(self, generation):
         expected = self.storage.identities.get(self.app.get("bulk_pool"))
         if generation.get("bulk_uuid") != expected:
-            raise RuntimeError("Migrate the existing generations before starting with a different bulk pool")
+            raise RuntimeError("The configured bulk filesystem does not match the stored application generation")
 
     def bulk_data(self, generation):
         self.check_placement(generation)
@@ -546,8 +546,7 @@ class App:
             for path in root.glob("gen-*"):
                 if path.name not in names and path.is_dir() and not path.is_symlink():
                     shutil.rmtree(path)
-        tracked = set(self.state["images"]) | {key for key in self.state["failed"] if not key.startswith("group:")}
-        for image in tracked - protected:
+        for image in set(self.state["images"]) - protected:
             if command("podman", "image", "exists", image, check=False, timeout=30) == 0:
                 if command("podman", "image", "rm", image, check=False, timeout=60) != 0:
                     images.add(image)
