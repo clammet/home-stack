@@ -1201,12 +1201,18 @@ def operate(config, action, root=ROOT):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("reconcile", "update", "check", "stop", "status", "os-update"))
+    parser.add_argument("--no-wait", action="store_true", help="Return immediately if maintenance holds the status lock")
     args = parser.parse_args()
+    if args.no_wait and args.action != "status":
+        parser.error("--no-wait is only available for status")
     os.umask(0o077)
     config = json.loads(CONFIG.read_text())
     # OS and container maintenance share this lock, including health-checker.
     with open("/run/home-stack.lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if args.no_wait else 0))
+        except BlockingIOError:
+            raise SystemExit(os.EX_TEMPFAIL) from None
         raise SystemExit(operate(config, args.action))
 
 

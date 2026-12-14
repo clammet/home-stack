@@ -1,0 +1,172 @@
+import base64
+from datetime import datetime, timedelta, timezone
+import hashlib
+from importlib.util import find_spec
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from home_stack.config import load
+from home_stack.provision import render
+from runtime.dashboard_ops import dispatch, status_report
+
+
+class DashboardConfigTests(unittest.TestCase):
+    def test_export_is_loaded_into_the_dashboard_settings_only(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            private = root / "secrets"
+            private.mkdir()
+            auth = {"version": 1, "rp_id": "stack.example.net",
+                    "user_id": base64.urlsafe_b64encode(bytes(32)).decode().rstrip("="),
+                    "credential": base64.urlsafe_b64encode(bytes(48)).decode()}
+            export = private / "dashboard-auth.json"
+            export.write_text(json.dumps(auth))
+            path = root / "config.json"
+            path.write_text(json.dumps({"apps": [{"name": "ha", "kind": "homeassistant"}],
+                                        "dashboard": {"origin": "https://stack.example.net",
+                                                      "auth": "secrets/dashboard-auth.json"}}))
+            config = load(path)
+            self.assertEqual(config["dashboard"]["auth"], auth)
+            rendered = root / "rendered"
+            render(config, rendered)
+            payload = rendered / "payload"
+            self.assertEqual(json.loads((payload / "dashboard.json").read_text())["auth"], auth)
+            self.assertNotIn("dashboard", json.loads((payload / "config.json").read_text()))
+            export.write_text("null")
+            with self.assertRaises(ValueError):
+                load(path)
+            auth["rp_id"] = "other.example.net"
+            export.write_text(json.dumps(auth))
+            with self.assertRaises(ValueError):
+                load(path)
+
+    def test_plaintext_lan_origin_and_host_port_collisions_are_rejected(self):
+        apps = 'apps=[{"name":"ha","kind":"homeassistant"}]'
+        with self.assertRaisesRegex(ValueError, "dashboard.origin"):
+            load(overrides=[apps, 'dashboard={"origin":"http://stack.example.net:8765"}'])
+        with self.assertRaisesRegex(ValueError, "Conflicting host port"):
+            load(overrides=[apps, 'dashboard={"origin":"http://localhost:8123"}'])
+        with self.assertRaisesRegex(ValueError, "LAN listener requires dashboard.tls"):
+            load(overrides=[apps, 'dashboard={"origin":"https://stack.home.arpa","listen_address":"0.0.0.0"}'])
+        config = load(overrides=[apps, 'dashboard={"origin":"http://localhost:8876"}'])
+        self.assertEqual(config["dashboard"]["port"], 8876)
+        self.assertEqual(config["dashboard"]["listen_address"], "127.0.0.1")
+
+    @unittest.skipUnless(find_spec("cryptography"), "requires cryptography to generate a test certificate")
+    def test_lan_tls_uses_the_appliance_address_and_keeps_the_key_out_of_runtime_config(self):
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import NameOID
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            private = root / "secrets"
+            private.mkdir()
+            key = ec.generate_private_key(ec.SECP256R1())
+            subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "stack.home.arpa")])
+            now = datetime.now(timezone.utc)
+            cert = (x509.CertificateBuilder().subject_name(subject).issuer_name(subject)
+                    .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                    .not_valid_before(now - timedelta(hours=1)).not_valid_after(now + timedelta(days=1))
+                    .sign(key, hashes.SHA256()))
+            (private / "chain.pem").write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+            (private / "key.pem").write_bytes(key.private_bytes(
+                serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+            settings = {"apps": [{"name": "ha", "kind": "homeassistant"}],
+                        "network": {"address": "192.168.5.8/24", "gateway": "192.168.5.1"},
+                        "dashboard": {"origin": "https://stack.home.arpa:8765", "tls": {
+                            "certificate": {"secret_file": "secrets/chain.pem"},
+                            "key": {"secret_file": "secrets/key.pem"}}}}
+            path = root / "config.json"
+            path.write_text(json.dumps(settings))
+            rendered = root / "rendered"
+            render(load(path), rendered)
+            payload = rendered / "payload"
+            runtime = json.loads((payload / "dashboard.json").read_text())
+            self.assertEqual((runtime["listen_address"], runtime["port"], runtime["tls"]),
+                             ("192.168.5.8", 8765, True))
+            self.assertEqual((payload / "tls-key.pem").stat().st_mode & 0o777, 0o600)
+            self.assertNotIn("PRIVATE KEY", (payload / "dashboard.json").read_text())
+            self.assertIn("firewall-offline-cmd --add-port=8765/tcp", (rendered / "script").read_text())
+            settings.pop("network")
+            path.write_text(json.dumps(settings))
+            self.assertEqual(load(path)["dashboard"]["listen_address"], "0.0.0.0")
+
+
+class DashboardOperationTests(unittest.TestCase):
+    def test_controller_fault_exit_can_still_provide_status(self):
+        report = {"faults": {"pihole:runtime": "Probe failed"}, "apps": {}, "storage": {}}
+        result = subprocess.CompletedProcess(["controller", "status"], 1, stdout=json.dumps(report))
+        self.assertEqual(status_report(result), (report, None))
+
+    @patch("runtime.dashboard_ops.run")
+    def test_actions_only_queue_the_configured_systemd_services(self, run):
+        run.return_value = subprocess.CompletedProcess([], 0)
+        config = {"storage": {}}
+        self.assertEqual(dispatch("action:sshd.service", config, False)[0], 404)
+        self.assertEqual(dispatch("action:update --now", config, False)[0], 404)
+        self.assertEqual(dispatch("action:usb-scrub", config, False)[0], 404)
+        run.assert_not_called()
+        self.assertEqual(dispatch("action:update", config, False)[0], 202)
+        run.assert_called_once_with("systemctl", "--no-ask-password", "--no-block", "start", "--",
+                                    "home-stack-update.service")
+
+
+@unittest.skipUnless(find_spec("fido2"), "requires the dashboard's FIDO2 dependency")
+class DashboardPasskeyTests(unittest.TestCase):
+    def test_signed_assertion_works_after_import_and_cannot_be_replayed(self):
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from fido2.cose import ES256
+        from fido2.utils import websafe_encode
+        from fido2.webauthn import AttestationObject, AttestedCredentialData, AuthenticatorData, CollectedClientData
+
+        from runtime.dashboard import Passkeys, RequestError
+
+        origin = "https://stack.example.net"
+        rp_hash = hashlib.sha256(b"stack.example.net").digest()
+        private_key = ec.generate_private_key(ec.SECP256R1())
+        credential_id = b"synthetic-test-credential"
+        public_key = ES256.from_cryptography_key(private_key.public_key())
+        attested = AttestedCredentialData.create(bytes(16), credential_id, public_key)
+        flags = AuthenticatorData.FLAG.UP | AuthenticatorData.FLAG.UV
+        registration_data = AuthenticatorData.create(rp_hash, flags | AuthenticatorData.FLAG.AT, 0, attested)
+        attestation = AttestationObject.create("none", registration_data, {})
+        descriptor = {"rawId": websafe_encode(credential_id), "type": "public-key"}
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            original = Passkeys(origin, root / "auth.json", None)
+            registration = original.begin()
+            client_data = CollectedClientData.create("webauthn.create", registration["publicKey"]["challenge"], origin)
+            self.assertIsNone(original.complete(registration["flow"], {
+                **descriptor, "response": {"clientDataJSON": websafe_encode(client_data),
+                                           "attestationObject": websafe_encode(attestation)}}))
+            export = json.loads((root / "auth.json").read_text())
+            restored = Passkeys(origin, root / "restored.json", export)
+            self.assertEqual(json.loads((root / "restored.json").read_text()), export)
+
+            def assertion(options, assertion_origin):
+                client = CollectedClientData.create("webauthn.get", options["publicKey"]["challenge"], assertion_origin)
+                auth_data = AuthenticatorData.create(rp_hash, flags, 1)
+                signature = private_key.sign(auth_data + client.hash, ec.ECDSA(hashes.SHA256()))
+                return {**descriptor, "response": {
+                    "clientDataJSON": websafe_encode(client), "authenticatorData": websafe_encode(auth_data),
+                    "signature": websafe_encode(signature), "userHandle": export["user_id"]}}
+
+            options = restored.begin()
+            with self.assertRaises(RequestError):
+                restored.complete(options["flow"], assertion(options, "https://other.example.net"))
+            options = restored.begin()
+            response = assertion(options, origin)
+            token = restored.complete(options["flow"], response)
+            self.assertTrue(restored.signed_in(token))
+            with self.assertRaises(RequestError):
+                restored.complete(options["flow"], response)
+            restored.sign_out(token)
+            self.assertFalse(restored.signed_in(token))

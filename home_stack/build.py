@@ -14,11 +14,13 @@ import tempfile
 import urllib.request
 import urllib.parse
 import uuid
+from zipfile import ZipFile
 
 from .config import load
 from .provision import render
 from .pxe_fleet import FLEET_ARCHIVE, FLEET_IMAGE
 from .targets import UPSTREAM_BASE, validate_elf, validate_container
+from runtime.dashboard_config import FIDO2_SHA256, FIDO2_URL, FIDO2_WHEEL
 from runtime.images import OPENWISP_ROLES, deployment_name, image_references, openwisp_release_version
 
 MIB = 1024 * 1024
@@ -301,6 +303,13 @@ def main():
                 shutil.copyfileobj(source, target, 8 * MIB)
             combustion = workspace / "combustion"
             render(config, combustion, nvme_uuid=bulk_uuid)
+            if config["dashboard"]:
+                wheel = workspace / FIDO2_WHEEL
+                download(FIDO2_URL, wheel)
+                if checksum(wheel) != FIDO2_SHA256:
+                    raise ValueError("Dashboard FIDO2 dependency SHA-256 mismatch")
+                with ZipFile(wheel) as package:
+                    package.extractall(combustion / "payload" / "dashboard")
             archives = workspace / "archives"
             archives.mkdir()
             containers = bundle_containers(config, archives)

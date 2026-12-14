@@ -84,6 +84,7 @@ The builder reads `config.json` from the directory passed to `--config-dir`. Unk
 | `storage` | Optional `nvme_bulk_mib` within `image_size_mib` and `usb_uuid` for the Btrfs USB mirror |
 | `network` | Wired interface (`null` selects Ethernet automatically; explicit names such as `end0` also work), optional static IPv4 address/gateway, independent host DNS |
 | `pxe_fleet` | Optional Fleet desired state and Pi 2 thermostat commissioning settings |
+| `dashboard` | Optional passkey-only dashboard with appliance health, diagnostics and maintenance controls |
 | `updates` | Container/OS systemd calendars, jitter, health probation, failed-image cooldown |
 | `logging` | RAM-only or no host journal; default severity is `crit` |
 | `notifications.webhook_url` | Optional HTTPS endpoint receiving JSON on faults and recovery; no routine healthy notifications |
@@ -109,6 +110,10 @@ TCP health uses `{"kind":"tcp","port":8088}`. Generic containers can opt into ho
 Adlists seed new Pi-hole data only; subsequent UI changes survive updates. Pi-hole environment settings remain authoritative. Home Assistant keeps configuration, integration state and recorder history on SSD. Its initial YAML limits application logging to warnings; unlike Pi-hole's logs, its own files can persist in its data directory.
 
 Pi-hole settings also accept `dnssec` and `domain_needed` booleans (both default to false). `domain_needed` prevents forwarding queries for plain names without a domain to upstream DNS. `cache_optimizer` limits how many seconds stale cache entries may be served while refreshing them (default 3600; -1 disables this, 0 allows unlimited age). `web_session_timeout` is in seconds (default 1800). These map to [Pi-hole's FTL settings](https://docs.pi-hole.net/ftldns/configfile/).
+
+## Appliance dashboard
+
+Enable the dashboard in your private configuration to check app health, storage, and faults, inspect host and network diagnostics, and queue maintenance over HTTPS on your LAN. On the first visit, register one passkey. Export its settings from the dashboard to reuse it when you rebuild. See [dashboard setup and passkey export](docs/dashboard.md).
 
 ## Updates and recovery
 

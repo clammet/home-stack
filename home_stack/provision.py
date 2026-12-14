@@ -1,11 +1,14 @@
 """Generate the first-boot Combustion seed and systemd services."""
 import base64
+from ipaddress import IPv4Address
 import json
+import os
 from pathlib import Path
 import shlex
 import shutil
 from .pxe_fleet import (FLEET_ARCHIVE, QUADLET, THERMOSTAT_PACKAGE,
                         fleet_ports, fleet_spec, load_image_script, serial_suffix, thermostat_toml)
+from runtime.dashboard_config import TLS_CERTIFICATE, TLS_KEY
 from runtime.images import deployment_name, image_references, jellyfin_ports, transmission_ports
 from runtime.storage import POOL_ROOT, POOL_UUID_KEYS, mount_unit
 
@@ -126,6 +129,87 @@ TimeoutStartSec=infinity
               timer("home-stack-usb-scrub", "monthly", 3600), 0o644)
 
 
+def dashboard_seed(settings, fleet, payload, units):
+    dashboard = payload / "dashboard"
+    for name in ("dashboard.py", "dashboard_config.py"):
+        write(dashboard, name, RUNTIME.with_name(name).read_text(), 0o644)
+    for name in ("index.html", "dashboard.css", "dashboard.js"):
+        source = RUNTIME.parent / "dashboard_ui" / name
+        write(dashboard, f"dashboard_ui/{name}", source.read_text(), 0o644)
+    write(payload, "dashboard_ops.py", RUNTIME.with_name("dashboard_ops.py").read_text())
+    config = dict(settings, fleet=fleet is not None)
+    tls = config["tls"]
+    config["tls"] = tls is not None
+    write(payload, "dashboard.json", json.dumps(config, indent=2) + "\n")
+    if tls is not None:
+        write(payload, TLS_CERTIFICATE, tls["certificate"].rstrip() + "\n")
+        write(payload, TLS_KEY, tls["key"].rstrip() + "\n")
+    write(payload, "dashboard.sysusers", 'u home-stack-dashboard - "Home Stack dashboard"\n', 0o644)
+    bind_cap = "CAP_NET_BIND_SERVICE" if settings["port"] < 1024 else ""
+    write(units, "home-stack-dashboard.service", f"""[Unit]
+Description=Home Stack dashboard
+Wants=network-online.target
+Requires=home-stack-dashboard-ops.socket
+After=network-online.target home-stack-dashboard-ops.socket
+[Service]
+User=home-stack-dashboard
+Group=home-stack-dashboard
+StateDirectory=home-stack-dashboard
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=python3 %E/home-stack-dashboard/dashboard.py %E/home-stack-dashboard/settings.json %S/home-stack-dashboard %t/home-stack-dashboard-ops.sock
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+CapabilityBoundingSet={bind_cap}
+AmbientCapabilities={bind_cap}
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+[Install]
+WantedBy=multi-user.target
+""", 0o644)
+    write(units, "home-stack-dashboard-ops.socket", """[Unit]
+Description=Home Stack dashboard operations socket
+[Socket]
+ListenStream=%t/home-stack-dashboard-ops.sock
+Accept=yes
+SocketGroup=home-stack-dashboard
+SocketMode=0660
+MaxConnections=8
+RemoveOnStop=yes
+""", 0o644)
+    write(units, "home-stack-dashboard-ops@.service", """[Unit]
+Description=Run a Home Stack dashboard operation
+[Service]
+Type=exec
+ExecStart=python3 %E/home-stack/dashboard_ops.py %E/home-stack-dashboard/settings.json
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=40s
+UMask=0077
+""", 0o644)
+    etc = Path(os.sep) / "etc"
+    target = etc / "home-stack-dashboard"
+    sysusers = etc / "sysusers.d" / "home-stack-dashboard.conf"
+    tls_install = ""
+    if tls is not None:
+        tls_install = f"install -m 640 -g home-stack-dashboard payload/{TLS_CERTIFICATE} payload/{TLS_KEY} {target}/\n"
+    return f"""install -D -m 644 payload/dashboard.sysusers {sysusers}
+systemd-sysusers {sysusers}
+install -d -m 755 {target}
+cp -R payload/dashboard/. {target}/
+for asset in payload/dashboard/*; do
+    chmod -R a+rX "{target}/${{asset##*/}}"
+done
+install -m 640 -g home-stack-dashboard payload/dashboard.json {target}/settings.json
+{tls_install}install -m 600 payload/dashboard_ops.py {etc / 'home-stack'}/
+"""
+
+
 def render(config, destination, *, nvme_uuid=None):
     root = Path(destination)
     root.mkdir(parents=True, mode=0o700)
@@ -153,7 +237,7 @@ dns-priority=-100
     if n["address"]:
         network += f"address1={n['address']},{n['gateway']}\n"
     network += "[ipv6]\nmethod=disabled\n"
-    runtime_config = {key: value for key, value in config.items() if key != "pxe_fleet"}
+    runtime_config = {key: value for key, value in config.items() if key not in ("pxe_fleet", "dashboard")}
     runtime_config["storage"] = storage
     write(payload, "config.json", json.dumps(runtime_config, indent=2) + "\n")
     for app in apps:
@@ -212,6 +296,11 @@ WantedBy=timers.target
         if config["updates"][key]:
             write(units, service + ".timer", timer(service, config["updates"][key], config["updates"]["random_delay_seconds"]), 0o644)
             enabled.append(service + ".timer")
+    dashboard = config.get("dashboard")
+    dashboard_install = ""
+    if dashboard:
+        dashboard_install = dashboard_seed(dashboard, pxe_fleet, payload, units)
+        enabled.append("home-stack-dashboard.service")
     encoded = base64.b64encode(network.encode()).decode()
     packages = "podman python3 health-checker curl bluez"
     if any(a["kind"] in ("immich", "opencloud", "jellyfin", "openwisp", "transmission") for a in apps):
@@ -220,6 +309,10 @@ WantedBy=timers.target
         packages += " openssl"
     if nvme_uuid or storage.get("usb_uuid"):
         packages += " btrfsprogs util-linux"
+    if dashboard:
+        packages += " 'python3dist(cryptography) >= 40' iproute2 procps"
+        if not (nvme_uuid or storage.get("usb_uuid")):
+            packages += " util-linux"
     jellyfin_install = ("install -d -m 755 /etc/home-stack/jellyfin\n"
                         "install -m 755 payload/jellyfin/* /etc/home-stack/jellyfin/\n") if jellyfin else ""
     script = f"""#!/bin/bash
@@ -238,7 +331,7 @@ mountpoint -q /usr/local || mount /usr/local
 install -d -m 700 /etc/home-stack /var/lib/home-stack
 install -m 600 payload/config.json payload/*.env /etc/home-stack/
 install -m 644 payload/controller.py payload/ha_setup.py payload/images.py payload/storage.py /etc/home-stack/
-{jellyfin_install}install -m 644 payload/units/* /etc/systemd/system/
+{jellyfin_install}{dashboard_install}install -m 644 payload/units/* /etc/systemd/system/
 printf '%s\\n' {shlex.quote(config['hostname'])} > /etc/hostname
 ln -snf {shlex.quote('/usr/share/zoneinfo/' + config['timezone'])} /etc/localtime
 
@@ -306,6 +399,8 @@ printf 'PasswordAuthentication no\\nKbdInteractiveAuthentication no\\nPermitRoot
             host = port.split(":")[0]
             protocol = port.split("/")[1]
             script += f"    firewall-offline-cmd --add-port={host}/{protocol}\n"
+    if dashboard and not IPv4Address(dashboard["listen_address"]).is_loopback:
+        script += f"    firewall-offline-cmd --add-port={dashboard['port']}/tcp\n"
     if config["ssh_authorized_keys"]:
         script += "    firewall-offline-cmd --add-service=ssh\n"
     if pxe_fleet:

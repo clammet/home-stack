@@ -5,10 +5,13 @@ import ipaddress
 import json
 from pathlib import Path, PurePosixPath
 import os
+import tempfile
 
 from .config_directory import expand, validate_setup
 from .pxe_fleet import (FLEET_CONTROLLER_IMAGE, FLEET_CONTROL_PORT, FLEET_RAM_HTTPS_PORT,
                         THERMOSTAT_RELEASE_ASSET, THERMOSTAT_RELEASE_URL, fleet_ports, serial_suffix)
+from runtime.dashboard_config import (DEFAULT_PORT, LOOPBACK, TLS_CERTIFICATE, TLS_KEY,
+                                      dashboard_origin, dashboard_tls_context, validate_dashboard_auth)
 from runtime.images import (IMMICH_DATABASE, IMMICH_REDIS, OPENWISP_RELEASE_REPOSITORY,
                             deployment_name, image_references, jellyfin_ports, transmission_ports)
 from runtime.storage import UUID_RE, POOL_UUID_KEYS
@@ -28,6 +31,7 @@ DEFAULTS = {
     "notifications": {"webhook_url": None},
     "storage": {"nvme_bulk_mib": 0, "usb_uuid": None},
     "pxe_fleet": None,
+    "dashboard": None,
     "apps": [{"name": "pihole", "kind": "pihole"},
              {"name": "homeassistant", "kind": "homeassistant"},
              {"name": "immich", "kind": "immich"},
@@ -123,6 +127,45 @@ def registry_reference(value):
             or not ("." in registry or ":" in registry or registry == "localhost")):
         raise ValueError("Container image must be a fully qualified registry reference")
     return ref
+
+
+def dashboard_config(value, network):
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) - {"origin", "port", "auth", "tls", "listen_address"}:
+        raise ValueError("dashboard must specify origin and may specify port, auth, tls and listen_address")
+    origin = dashboard_origin(value.get("origin"))
+    tls = value.get("tls")
+    default_port, default_address = DEFAULT_PORT, LOOPBACK
+    if tls is not None:
+        if origin.scheme != "https":
+            raise ValueError("dashboard.tls requires an HTTPS dashboard.origin")
+        if (not isinstance(tls, dict) or set(tls) != {"certificate", "key"}
+                or not all(isinstance(pem, str) and pem.strip() for pem in tls.values())):
+            raise ValueError("dashboard.tls requires a PEM certificate and private key")
+        with tempfile.TemporaryDirectory(prefix="home-stack-dashboard-tls-") as tmp:
+            directory = Path(tmp)
+            (directory / TLS_CERTIFICATE).write_text(tls["certificate"])
+            (directory / TLS_KEY).write_text(tls["key"])
+            try:
+                dashboard_tls_context(directory)
+            except OSError:
+                raise ValueError("dashboard.tls requires a valid PEM certificate and matching unencrypted key") from None
+        default_port = origin.port or 443
+        default_address = str(ipaddress.IPv4Interface(network["address"]).ip) if network["address"] else "0.0.0.0"
+    elif origin.scheme == "http":
+        default_port = origin.port
+    port = value.get("port", default_port)
+    integer(port, 1 if tls is not None else 1024, 65535, "dashboard.port")
+    address = ipaddress.IPv4Address(line(value.get("listen_address", default_address), "dashboard.listen_address"))
+    if address.is_multicast or address.is_reserved:
+        raise ValueError("dashboard.listen_address must be a LAN or loopback IPv4 address")
+    if tls is None and not address.is_loopback:
+        raise ValueError("A dashboard LAN listener requires dashboard.tls")
+    if value.get("auth") is not None:
+        validate_dashboard_auth(value["auth"], origin.hostname)
+    return {"origin": value["origin"], "port": port, "auth": value.get("auth"),
+            "tls": tls, "listen_address": str(address)}
 
 
 def validate_pxe_fleet(value, config):
@@ -490,12 +533,17 @@ def load(path=None, overrides=()):
     if not isinstance(config["apps"], list) or not config["apps"]:
         raise ValueError("apps must be a nonempty array")
     config["apps"] = [app_config(app) for app in config["apps"]]
+    dashboard = config["dashboard"] = dashboard_config(config["dashboard"], n)
     validate_pxe_fleet(config["pxe_fleet"], config)
     transmission_apps = {app["name"] for app in config["apps"] if app["enabled"] and app["kind"] == "transmission"}
     names, deployments, presets, ports = set(), set(), set(), set()
     fleet = config["pxe_fleet"]
     pxe_ports = set(fleet_ports(fleet["config"], thermostat=fleet["thermostat"] is not None)) if fleet else set()
     ports.update(pxe_ports)
+    dashboard_ports = {(dashboard["port"], "tcp")} if dashboard else set()
+    if dashboard_ports & ports:
+        raise ValueError("Conflicting dashboard host port")
+    ports.update(dashboard_ports)
     for app in config["apps"]:
         if app["name"] in names:
             raise ValueError("App names must be unique")
@@ -538,14 +586,14 @@ def load(path=None, overrides=()):
             bindings = transmission_ports(app)
         if kind == "jellyfin":
             bindings = jellyfin_ports(app)
-        if kind == "container" and app["network"] == "host" and pxe_ports:
+        if kind == "container" and app["network"] == "host" and (pxe_ports or dashboard_ports):
             health = app["health"]
             if health["kind"] == "http":
                 parsed = urlsplit(health["url"])
                 port = parsed.port or (443 if parsed.scheme == "https" else 80)
             else:
                 port = health["port"]
-            if (port, "tcp") in pxe_ports:
+            if (port, "tcp") in (pxe_ports | dashboard_ports):
                 raise ValueError("Conflicting host port")
         for binding in bindings:
             host, _, protocol = re.split(r"[:/]", binding)

@@ -116,6 +116,15 @@ def seed_files(root, specification):
 
 def expand(raw, root):
     raw = copy.deepcopy(raw)
+    dashboard = raw.get("dashboard")
+    if isinstance(dashboard, dict) and isinstance(dashboard.get("auth"), str):
+        try:
+            exported = json.loads(read_file(root, dashboard["auth"], secret=True))
+            if not isinstance(exported, dict):
+                raise ValueError
+        except (ValueError, UnicodeError):
+            raise ValueError("Cannot read dashboard auth export from secrets/") from None
+        dashboard["auth"] = exported
     for app in raw.get("apps", []):
         if not isinstance(app, dict):
             continue

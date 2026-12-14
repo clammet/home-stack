@@ -1,0 +1,120 @@
+"""Serve fixed appliance operations over a group-restricted systemd socket."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+if __package__:
+    from .controller import CONFIG
+else:
+    from controller import CONFIG
+
+MAINTENANCE = {
+    "reconcile": "home-stack.service",
+    "update": "home-stack-update.service",
+    "os-update": "home-stack-os-update.service",
+    "usb-scrub": "home-stack-usb-scrub.service",
+}
+
+
+def run(*args, timeout=5):
+    return subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          errors="replace", timeout=timeout, check=False)
+
+
+def units_status(units):
+    result = run("systemctl", "show", "--no-pager", "--property=Id,LoadState,ActiveState,SubState,Result", "--", *units)
+    states = {}
+    for block in result.stdout.strip().split("\n\n"):
+        values = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        if "Id" in values:
+            states[values.pop("Id")] = values
+    return states
+
+
+def overview(config, actions, fleet):
+    services = list(actions.values())
+    if fleet:
+        services.append("pxe-fleet.service")
+    units = units_status(services)
+    try:
+        result = run(sys.executable, str(CONFIG.with_name("controller.py")), "status", "--no-wait", timeout=30)
+    except subprocess.TimeoutExpired:
+        report, message = None, "The app health check timed out."
+    else:
+        report, message = status_report(result)
+    return {"hostname": config["hostname"], "report": report, "message": message,
+            "actions": actions, "units": units}
+
+
+def status_report(result):
+    try:
+        report = json.loads(result.stdout)
+        return report, None
+    except ValueError:
+        message = ("Maintenance is running. Refresh to check app health when it finishes."
+                   if result.returncode == os.EX_TEMPFAIL else "The controller did not return a status report.")
+        return None, message
+
+
+def diagnostic(name, units):
+    if name == "host":
+        commands = [("uname", "-srmo"), ("free", "-h"),
+                    ("df", "-hl", "-x", "tmpfs", "-x", "devtmpfs"),
+                    ("lsblk", "-o", "NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS")]
+    elif name == "containers":
+        commands = [("podman", "ps", "--all", "--format", "table {{.Names}}\t{{.Image}}\t{{.Status}}")]
+    elif name == "network":
+        commands = [("ip", "-brief", "address"), ("ip", "route", "show"), ("ip", "-6", "route", "show")]
+    elif name == "timers":
+        commands = [("systemctl", "list-timers", "--all", "--no-pager", "--", "home-stack*.timer")]
+    elif name == "journal":
+        filters = ["--unit=" + unit for unit in units]
+        commands = [("journalctl", "--boot", "--no-pager", "--lines=100", "--output=short-iso", *filters)]
+    else:
+        return 404, {"error": "Unknown diagnostic."}
+    readings = []
+    for args in commands:
+        try:
+            result = run(*args)
+            output = (result.stdout + result.stderr).strip()
+            readings.append({"name": " ".join(args), "code": result.returncode, "output": output[:24000]})
+        except (OSError, subprocess.TimeoutExpired):
+            readings.append({"name": " ".join(args), "code": 1, "output": "Command failed to start or timed out."})
+    return 200, {"readings": readings}
+
+
+def dispatch(request, config, fleet):
+    actions = dict(MAINTENANCE)
+    if not config["storage"].get("usb_uuid"):
+        del actions["usb-scrub"]
+    if request == "status":
+        return 200, overview(config, actions, fleet)
+    kind, _, key = request.partition(":")
+    if kind == "diagnostic":
+        return diagnostic(key, [*actions.values(), "health-checker.service"])
+    if kind == "action" and key in actions:
+        unit = actions[key]
+        result = run("systemctl", "--no-ask-password", "--no-block", "start", "--", unit)
+        if result.returncode:
+            return 503, {"error": (result.stderr.strip() or f"Could not queue {unit}.")[:2000]}
+        return 202, {"unit": unit}
+    return 404, {"error": "Unknown operation."}
+
+
+def main():
+    request = sys.stdin.buffer.readline(65)
+    if len(request) > 64 or not request.endswith(b"\n"):
+        return
+    try:
+        config = json.loads(CONFIG.read_text())
+        settings = json.loads(Path(sys.argv[1]).read_text())
+        status, body = dispatch(request[:-1].decode("ascii"), config, settings["fleet"])
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        status, body = 503, {"error": "The appliance diagnostics command failed or timed out."}
+    print(json.dumps({"status": status, "body": body}))
+
+
+if __name__ == "__main__":
+    main()
