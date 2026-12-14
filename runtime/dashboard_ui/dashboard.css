@@ -40,6 +40,28 @@ p, small { color: var(--muted); }
 .panel + .panel, .grid + .panel { margin-top: 1rem; }
 .sign-in { max-width: 32rem; margin: 8vh auto 0; padding: 1.75rem; }
 .sign-in button { margin-top: 1.5rem; }
+.sign-in label { display: block; margin-top: 1rem; }
+a { color: var(--accent); }
+input:not([type=checkbox]), select {
+  display: block;
+  width: 100%;
+  margin-top: .25rem;
+  border: 1px solid var(--line);
+  background: var(--background);
+  color: var(--text);
+  font: inherit;
+  padding: .45rem .65rem;
+  border-radius: .45rem;
+}
+input[type=checkbox] { accent-color: var(--accent); }
+#proxy { overflow-wrap: anywhere; }
+#proxy h2 { margin: 0; }
+#certificate, #routes { margin-top: .85rem; }
+#public, #setup { border-top: 1px solid var(--line); margin-top: 1rem; padding-top: 1rem; }
+#setup-code { display: block; color: var(--accent); user-select: all; margin-top: .4rem; }
+#add-route { align-items: end; margin-top: 1rem; }
+#add-route label:not(.checkbox) { flex: 1 1 12rem; min-width: 0; }
+.checkbox { padding-bottom: .55rem; }
 
 button {
   display: inline-flex;

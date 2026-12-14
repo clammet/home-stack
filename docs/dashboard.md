@@ -6,6 +6,74 @@ The dashboard shows live app health and deployment generations, recorded faults,
 
 The maintenance controls queue the existing recovery, container update, and MicroOS update services. The USB scrub control appears when a USB mirror is configured. An accepted request is queued in systemd. Use **Refresh status** to see the service state and **Maintenance journal** to inspect the result.
 
+## Use Let's Encrypt and publish selected apps
+
+Use this mode for a browser-trusted dashboard on your LAN with optional internet access to individual apps. nginx terminates HTTPS. Certbot obtains one certificate covering two names you control. Separate hostnames keep the dashboard session cookie and browser permissions away from the apps. The dashboard always requires a passkey after enrollment.
+
+This mode uses [Let's Encrypt HTTP-01](https://letsencrypt.org/docs/challenge-types/). You need public DNS and inbound TCP 80 for validation and renewal. If your ISP blocks port 80 or uses carrier-grade NAT, you can instead supply a certificate obtained externally with DNS-01 using [direct LAN access](#enable-direct-lan-access).
+
+### Configure the image and router
+
+Add your public key to `ssh_authorized_keys` for the setup tunnel. Add this dashboard section to your private `config.json`, replacing both names and the contact email. Omit `dashboard.tls`. Use two distinct DNS names such as sibling subdomains. The dashboard origin needs an explicit free LAN port other than 80 or 443. For example, use 9000 if OpenWISP already owns 8443.
+
+```json
+{
+  "dashboard": {
+    "origin": "https://stack.example.net:8443",
+    "proxy": {
+      "public_host": "apps.example.net",
+      "email": "owner@example.net",
+      "http_port": 8080,
+      "setup_port": 8766
+    }
+  }
+}
+```
+
+1. Give the Pi a stable LAN address. Point both public A records at your router's public IPv4 address and keep them up to date. This appliance disables IPv6, so remove stale AAAA records for these names.
+2. In LAN DNS, resolve both names directly to the Pi. With Pi-hole you can put `"192.168.1.2 stack.example.net apps.example.net"` in its `settings.local_records` array, substituting the Pi's address.
+3. Build and boot the image. Configure only the following router forwards. Check the internal port carefully if Pi-hole uses its default port 80.
+
+| Router TCP port | Pi TCP port | Purpose |
+| --- | --- | --- |
+| 80 | 8080 (`http_port`) | Keep this forward for the life of the certificate. Only ACME challenge files are public over HTTP. |
+| 443 | 443 | Optional. Enable this forward when you want internet access to published apps. Unmatched paths return 404. |
+
+Keep the dashboard's HTTPS port, SSH, setup port, dashboard backend (default 8765), DNS and individual application ports off the internet. Avoid router DMZ or automatic port mappings. The existing LAN app ports remain open as before. The proxy assumes a LAN behind a router with unsolicited inbound traffic blocked. The dashboard HTTPS listener accepts private IPv4 and loopback clients. It has no route on public port 443.
+
+### Validate and enroll
+
+From your computer, open a local tunnel using the same setup port on both ends.
+
+```sh
+ssh -N -L localhost:8766:127.0.0.1:8766 root@<pi-address>
+```
+
+1. Open `http://localhost:8766`. Check that nginx is running. Read the [Let's Encrypt Subscriber Agreement](https://letsencrypt.org/repository/), then use **Test validation**. Certbot performs a staging dry run. If it fails, check both public DNS records and the port 80 forward before retrying.
+2. Select **Request certificate**. Wait for the certificate expiry date. The local page reports the last operation and any error. Certbot checks for renewal twice daily with a randomized delay after the first certificate is installed.
+3. Copy the private enrollment code and open `https://stack.example.net:8443` from the LAN. Enter the code and select **Register passkey**, then **Sign in with passkey**. The code expires on registration or dashboard restart. An imported passkey for this hostname skips enrollment. If you previously used a different hostname such as `stack.home.arpa`, register a new passkey on the new deployment. Close the SSH tunnel when finished.
+
+The setup listener binds only to IPv4 loopback. It can display the code, test validation, request a certificate and report certificate status without a passkey. It cannot configure routes, export credentials or run maintenance. Processes with access to host loopback, including host-network containers, are trusted for setup. Never proxy the setup port. The regular HTTP backend enforces authentication even for loopback connections.
+
+### Publish a route
+
+In **Web access**, select an application and add a disabled route. Check the app's own account settings and finish its onboarding before selecting **Enable**. Verify the result from a device off your LAN. Select **Disable** to stop new requests or **Remove** to forget the rule. No image rebuild is needed for route changes.
+
+- For `/media`, nginx redirects the exact path to `/media/`. With **Strip prefix** checked, `/media/photos` reaches the app as `/photos`. Uncheck it for apps configured with a base path of `/media`. Query strings and WebSocket upgrades are supported.
+- Apps that generate links or redirects from the site root may need their own base URL or trusted proxy settings. A route at `/` gives one app the entire public host. Prefixes cannot overlap, even when disabled.
+- Targets come from enabled web presets and generic containers with an HTTP health check on a published TCP port or host network. nginx connects to loopback. For apps with their own HTTPS listeners, the local hop uses TLS without verifying the app's certificate. The public connection always uses the Let's Encrypt certificate.
+
+**The dashboard passkey does not protect published apps.** A prefix mounts the whole application there. Apps on the public hostname share a [browser origin](https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Same-origin_policy) and may receive each other's cookies. Only publish mutually trusted services with appropriate authentication. To take everything offline independently of the Pi, remove the router's 443 forward.
+
+Routes and certificate material persist in the `home-stack-proxy` systemd state directory. The privileged operations service validates targets and prefixes, checks the candidate with `nginx -t`, reloads nginx and verifies activation through a loopback probe. Old workers have five seconds to drain, which can interrupt streams. On SELinux hosts the policy service labels the gateway state and listener ports for HTTP and enables `httpd_can_network_connect` at boot. That boolean applies to all host services in the HTTP server domain. SELinux stays enforcing.
+
+If the dashboard reports **Unconfirmed** routes, the running proxy could differ from the saved settings. Remove the 443 forward if necessary and use **Check renewal** to reconcile the configuration. If the dashboard is unavailable, inspect the local setup page and check the units over SSH.
+
+```sh
+systemctl status home-stack-proxy-policy.service home-stack-proxy.service
+systemctl status home-stack-certificate@request.service home-stack-certificate@renew.timer
+```
+
 ## Enable direct LAN access
 
 Point a LAN DNS name such as `stack.home.arpa` at the Pi. Put a PEM certificate chain for that name and its unencrypted private key in your private configuration directory. Use a certificate your browser trusts so it can offer passkey registration. [MDN Web Authentication API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Authentication_API)

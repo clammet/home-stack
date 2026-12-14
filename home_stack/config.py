@@ -129,11 +129,33 @@ def registry_reference(value):
     return ref
 
 
+def proxy_config(value, origin, tls):
+    proxy = merge({"public_host": None, "email": None, "http_port": 8080, "setup_port": 8766},
+                  value, "dashboard.proxy.")
+    if tls is not None or origin.scheme != "https" or not origin.port or origin.port == 80:
+        raise ValueError("dashboard.proxy needs an HTTPS dashboard.origin with a separate LAN port "
+                         "(such as 8443) and no dashboard.tls")
+    host = line(proxy["public_host"], "dashboard.proxy.public_host")
+    if not re.fullmatch(r"[a-z0-9.-]+", host):
+        raise ValueError("dashboard.proxy.public_host must be a DNS hostname")
+    dashboard_origin("https://" + host)
+    for name in (host, origin.hostname):
+        if "." not in name or name == "home.arpa" or name.endswith((".home.arpa", ".local", ".localhost", ".internal")):
+            raise ValueError("Let's Encrypt needs publicly registered DNS names")
+    if host == origin.hostname or host.endswith("." + origin.hostname) or origin.hostname.endswith("." + host):
+        raise ValueError("Use separate dashboard and public hostnames, such as stack.example.net and apps.example.net")
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", line(proxy["email"], "dashboard.proxy.email")):
+        raise ValueError("dashboard.proxy.email must be a contact email address")
+    integer(proxy["http_port"], 1, 65535, "dashboard.proxy.http_port")
+    integer(proxy["setup_port"], 1024, 65535, "dashboard.proxy.setup_port")
+    return proxy
+
+
 def dashboard_config(value, network):
     if value is None:
         return None
-    if not isinstance(value, dict) or set(value) - {"origin", "port", "auth", "tls", "listen_address"}:
-        raise ValueError("dashboard must specify origin and may specify port, auth, tls and listen_address")
+    if not isinstance(value, dict) or set(value) - {"origin", "port", "auth", "tls", "listen_address", "proxy"}:
+        raise ValueError("dashboard must specify origin and may specify port, auth, tls, listen_address and proxy")
     origin = dashboard_origin(value.get("origin"))
     tls = value.get("tls")
     default_port, default_address = DEFAULT_PORT, LOOPBACK
@@ -164,8 +186,18 @@ def dashboard_config(value, network):
         raise ValueError("A dashboard LAN listener requires dashboard.tls")
     if value.get("auth") is not None:
         validate_dashboard_auth(value["auth"], origin.hostname)
-    return {"origin": value["origin"], "port": port, "auth": value.get("auth"),
-            "tls": tls, "listen_address": str(address)}
+    settings = {"origin": value["origin"], "port": port, "auth": value.get("auth"),
+                "tls": tls, "listen_address": str(address)}
+    if value.get("proxy") is not None:
+        if str(address) != LOOPBACK:
+            raise ValueError("dashboard.proxy requires the default loopback listener")
+        settings["proxy"] = proxy_config(value["proxy"], origin, tls)
+    return settings
+
+
+def proxy_listeners(dashboard):
+    proxy = dashboard["proxy"]
+    return (proxy["http_port"], 443, urlsplit(dashboard["origin"]).port)
 
 
 def validate_pxe_fleet(value, config):
@@ -541,7 +573,12 @@ def load(path=None, overrides=()):
     pxe_ports = set(fleet_ports(fleet["config"], thermostat=fleet["thermostat"] is not None)) if fleet else set()
     ports.update(pxe_ports)
     dashboard_ports = {(dashboard["port"], "tcp")} if dashboard else set()
-    if dashboard_ports & ports:
+    if dashboard and "proxy" in dashboard:
+        for port in (*proxy_listeners(dashboard), dashboard["proxy"]["setup_port"]):
+            if (port, "tcp") in dashboard_ports:
+                raise ValueError("Conflicting dashboard proxy host port")
+            dashboard_ports.add((port, "tcp"))
+    if dashboard_ports & ports or (config["ssh_authorized_keys"] and (22, "tcp") in dashboard_ports):
         raise ValueError("Conflicting dashboard host port")
     ports.update(dashboard_ports)
     for app in config["apps"]:

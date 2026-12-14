@@ -3,6 +3,10 @@
 const byId = id => document.getElementById(id);
 const passkeyButton = byId("passkey");
 const refreshButton = byId("refresh");
+let setupOnly = false;
+let hasProxy = false;
+let gateway;
+let certificateTimer;
 const diagnosticButtons = [...byId("diagnostic-buttons").querySelectorAll("button")];
 const actions = {
   "reconcile": ["Reconcile apps", "Run the recovery and configuration checks now?"],
@@ -36,10 +40,15 @@ async function api(path, body) {
 }
 
 function showSignIn(registered) {
+  clearTimeout(certificateTimer);
+  gateway = null;
   byId("dashboard").hidden = true;
   byId("account").hidden = true;
   byId("sign-in").hidden = false;
-  for (const id of ["applications", "faults", "storage", "maintenance", "diagnostics"]) byId(id).replaceChildren();
+  for (const id of ["applications", "faults", "storage", "maintenance", "diagnostics", "certificate", "routes",
+    "target", "setup-code"]) byId(id).replaceChildren();
+  byId("enrollment").hidden = registered || !hasProxy;
+  byId("code").value = "";
   message("maintenance-message");
   byId("auth-heading").textContent = registered ? "Sign in to Home Stack" : "Set up your passkey";
   byId("auth-description").textContent = registered
@@ -55,7 +64,12 @@ function showSignIn(registered) {
 function showDashboard() {
   byId("sign-in").hidden = true;
   byId("dashboard").hidden = false;
-  byId("account").hidden = false;
+  byId("account").hidden = setupOnly;
+  byId("proxy").hidden = !hasProxy;
+  byId("setup").hidden = !setupOnly;
+  byId("public").hidden = setupOnly;
+  for (const id of ["overview", "maintenance-panel", "diagnostics-panel"]) byId(id).hidden = setupOnly;
+  if (setupOnly) byId("hostname").textContent = "Local certificate setup";
   message("message");
   refresh();
 }
@@ -64,7 +78,7 @@ passkeyButton.addEventListener("click", async () => {
   passkeyButton.disabled = true;
   message("message");
   try {
-    const {flow, registering, publicKey} = await api("/api/passkey/begin", {});
+    const {flow, registering, publicKey} = await api("/api/passkey/begin", {code: byId("code").value.trim()});
     const credential = registering
       ? await navigator.credentials.create({publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(publicKey)})
       : await navigator.credentials.get({publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(publicKey)});
@@ -195,11 +209,138 @@ function serviceEntry(key, unit, state) {
   return row;
 }
 
+function showRoutes() {
+  const {routes, public_host: host, targets} = gateway;
+  byId("public-heading").textContent = "Public routes on " + host;
+  const select = byId("target");
+  const selected = select.value;
+  select.replaceChildren(...Object.entries(targets).map(([name, url]) => new Option(name + " · " + url, name)));
+  if (Object.hasOwn(targets, selected)) select.value = selected;
+  byId("add-route").hidden = !select.options.length;
+  list("routes", routes.map((route, index) => {
+    const row = element("div", undefined, "entry service-row");
+    const text = element("div");
+    const url = "https://" + host + route.prefix;
+    const path = element(route.enabled ? "a" : "strong", route.prefix);
+    if (route.enabled) path.href = url;
+    text.append(path, " → " + route.target, element("p", route.strip ? "Strip prefix" : "Keep prefix"));
+    const controls = element("div", undefined, "button-row");
+    const toggle = element("button", route.enabled ? "Disable" : "Enable");
+    toggle.setAttribute("aria-label", toggle.textContent + " " + route.prefix);
+    toggle.onclick = () => {
+      if (!route.enabled && !window.confirm("Publish " + route.target + " at " + url +
+        "? Anyone on the internet can reach this app without a dashboard passkey.")) return;
+      saveRoutes(routes.map((item, i) => i === index ? {...item, enabled: !item.enabled} : item));
+    };
+    const remove = element("button", "Remove");
+    remove.onclick = () => {
+      if (window.confirm("Remove the route for " + route.prefix + "?")) {
+        saveRoutes(routes.filter((_, i) => i !== index));
+      }
+    };
+    const state = gateway.current === false ? badge("Unconfirmed", "attention")
+      : route.enabled ? badge("Public", "attention") : badge("Disabled", "");
+    controls.append(state, toggle, remove);
+    row.append(text, controls);
+    return row;
+  }), select.options.length ? "No routes configured." : "No eligible web applications.");
+}
+
+async function saveRoutes(routes) {
+  byId("public").inert = true;
+  message("route-message", "Applying routes…");
+  try {
+    const updated = await api("/api/proxy/routes", {routes, revision: gateway.revision});
+    if (byId("dashboard").hidden) return;
+    Object.assign(gateway, updated, {current: true});
+    byId("proxy-status").replaceChildren(badge("nginx running", "good"));
+    showRoutes();
+    message("route-message", "Routes saved.");
+    return true;
+  } catch (error) {
+    message("route-message", error.message);
+  } finally {
+    byId("public").inert = false;
+  }
+}
+
+byId("add-route").onsubmit = async event => {
+  event.preventDefault();
+  const input = byId("prefix").value.trim();
+  const prefix = input === "/" ? input : input.replace(/\/$/, "");
+  const route = {prefix, target: byId("target").value, strip: byId("strip").checked, enabled: false};
+  if (await saveRoutes([...gateway.routes, route])) byId("prefix").value = "";
+};
+
+function certificateBusy(busy) {
+  byId("test-cert").disabled = byId("request-cert").disabled = busy;
+  clearTimeout(certificateTimer);
+  if (busy) certificateTimer = setTimeout(refreshProxy, 2500);
+}
+
+async function refreshProxy() {
+  try {
+    const data = await api("/api/proxy");
+    if (byId("dashboard").hidden) return;
+    gateway = data;
+    const {origin, public_host: host, http_port: http, expires, active, busy, last} = data;
+    byId("proxy-status").replaceChildren(!active ? badge("nginx unreachable", "attention")
+      : data.current === false ? badge("Configuration out of sync", "attention") : badge("nginx running", "good"));
+    byId("certificate").replaceChildren(
+      element("h3", expires ? "Certificate expires " + new Date(expires).toLocaleString() : "No certificate installed"),
+      element("p", "Point both " + new URL(origin).hostname + " and " + host +
+        " at your public IP. Forward TCP 80 to port " + http + " for validation and renewal."),
+      element("p", "Forward TCP 443 only when publishing apps. Keep the dashboard and all other ports private."));
+    if (data.current === false && expires) {
+      byId("certificate").append(element("p", "Live routes could not be confirmed. Remove the 443 forward if needed, " +
+        "then check renewal to reapply the saved configuration.", "attention"));
+    }
+    if (last) {
+      const summary = "Last " + last.action + " · " + new Date(last.time * 1000).toLocaleString();
+      byId("certificate").append(element("p", summary + (last.success ? " · Succeeded" : " · Failed"),
+        last.success ? "good" : "attention"));
+      if (last.error) byId("certificate").append(element("pre", last.error));
+    }
+    byId("request-cert").textContent = expires ? "Check renewal" : "Request certificate";
+    message("certificate-message", busy ? "Certificate operation in progress…" : "");
+    certificateBusy(busy);
+    if (setupOnly) {
+      byId("last-checked").textContent = "Checked at " + new Date().toLocaleTimeString();
+      byId("dashboard-link").href = byId("dashboard-link").textContent = origin;
+      const {code} = await api("/api/enrollment-code", {});
+      byId("enrollment-help").hidden = !code;
+      byId("setup-code").textContent = code || "Owner passkey registered.";
+    } else {
+      showRoutes();
+    }
+  } catch (error) {
+    certificateBusy(false);
+    message("certificate-message", error.message);
+  }
+}
+
+for (const action of ["test", "request"]) {
+  byId(action + "-cert").onclick = async () => {
+    const purpose = action === "test" ? "Test validation using the staging service" : "Request or renew the trusted certificate";
+    if (!window.confirm(purpose + " and agree to the Let's Encrypt Subscriber Agreement (https://letsencrypt.org/repository/)?")) return;
+    try {
+      certificateBusy(true);
+      await api("/api/proxy/" + action, {agree: true});
+      message("certificate-message", "Request queued…");
+    } catch (error) {
+      certificateBusy(false);
+      message("certificate-message", error.message);
+    }
+  };
+}
+
 async function refresh() {
   if (refreshButton.disabled) return;
   refreshButton.disabled = true;
   refreshButton.textContent = "Checking…";
   try {
+    if (hasProxy) await refreshProxy();
+    if (setupOnly || byId("dashboard").hidden) return;
     const status = await api("/api/status");
     if (!byId("dashboard").hidden) renderStatus(status);
   } catch (error) {
@@ -236,5 +377,10 @@ for (const button of diagnosticButtons) {
 }
 
 api("/api/session")
-  .then(session => session.authenticated ? showDashboard() : showSignIn(session.registered))
+  .then(session => {
+    setupOnly = session.setup;
+    hasProxy = session.proxy;
+    if (setupOnly || session.authenticated) showDashboard();
+    else showSignIn(session.registered);
+  })
   .catch(error => message("message", error.message));

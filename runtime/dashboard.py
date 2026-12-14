@@ -10,7 +10,7 @@ from pathlib import Path
 import secrets
 import socket
 import tempfile
-from threading import BoundedSemaphore, Lock
+from threading import BoundedSemaphore, Lock, Thread
 import time
 
 from cryptography.exceptions import UnsupportedAlgorithm
@@ -68,7 +68,7 @@ def expire(entries, maximum):
 
 
 class Passkeys:
-    def __init__(self, origin, path, seed):
+    def __init__(self, origin, path, seed, *, require_code=False):
         self.path = path
         self.origin = dashboard_origin(origin)
         self.rp_id = self.origin.hostname
@@ -80,6 +80,7 @@ class Passkeys:
         self.lock = Lock()
         self.pending = {}
         self.sessions = {}
+        self.enrollment_code = secrets.token_hex(10) if require_code else None
         imported = False
         try:
             self.settings = json.loads(path.read_text())
@@ -102,9 +103,12 @@ class Passkeys:
         with self.lock:
             self.sessions.pop(token, None)
 
-    def begin(self):
+    def begin(self, code=None):
         with self.lock:
             registering = self.credential is None
+            if registering and self.enrollment_code and not (
+                    isinstance(code, str) and code.isascii() and secrets.compare_digest(code, self.enrollment_code)):
+                raise RequestError(403, "Enter the enrollment code from the local setup page.")
             user_id = secrets.token_bytes(32) if registering else auth_bytes(self.settings["user_id"], 32, 32)
             if registering:
                 options, state = self.fido.register_begin(
@@ -145,6 +149,7 @@ class Passkeys:
             if registering:
                 write_auth(self.path, settings)
                 self.settings, self.credential = settings, credential
+                self.enrollment_code = None
                 return None
             expire(self.sessions, 32)
             token = secrets.token_urlsafe(32)
@@ -191,9 +196,10 @@ class Handler(BaseHTTPRequestHandler):
     def dispatch(self):
         try:
             auth = self.server.auth
-            if self.headers.get_all("Host") != [auth.origin.netloc]:
+            origin = self.server.origin
+            if self.headers.get_all("Host") != [origin.netloc]:
                 raise RequestError(400, "Open the dashboard at its configured address.")
-            if self.command == "POST" and self.headers.get_all("Origin") != [auth.origin.geturl()]:
+            if self.command == "POST" and self.headers.get_all("Origin") != [origin.geturl()]:
                 raise RequestError(403, "Request origin does not match the dashboard address.")
             cookies = SimpleCookie()
             try:
@@ -218,12 +224,19 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(200, payload, mime)
                 return
             if path == "/api/session":
-                self.send_json(200, {"authenticated": auth.signed_in(token), "registered": auth.credential is not None})
+                self.send_json(200, {"authenticated": not self.server.setup_only and auth.signed_in(token),
+                                     "registered": auth.credential is not None, "setup": self.server.setup_only,
+                                     "proxy": self.server.proxy})
                 return
+        data = self.read_json() if self.command == "POST" else None
+        if self.server.setup_only:
+            if path == "/api/enrollment-code" and self.command == "POST":
+                self.send_json(200, {"code": auth.enrollment_code if auth.credential is None else None})
+                return
+            return self.proxy_route(path, data)
         if self.command == "POST":
-            data = self.read_json()
             if path == "/api/passkey/begin":
-                self.send_json(200, auth.begin())
+                self.send_json(200, auth.begin(data.get("code")))
                 return
             if path == "/api/passkey/complete":
                 session = auth.complete(data.get("flow"), data.get("credential"))
@@ -236,7 +249,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
         if not auth.signed_in(token):
             raise RequestError(401, "Sign in with your passkey.")
-        if self.command == "GET" and path == "/api/auth-export":
+        if self.server.proxy and path.startswith("/api/proxy"):
+            self.proxy_route(path, data)
+        elif self.command == "GET" and path == "/api/auth-export":
             self.send_json(200, auth.settings, [("Content-Disposition", 'attachment; filename="dashboard-auth.json"')])
         elif self.command == "GET" and path == "/api/status":
             self.operation("status")
@@ -245,6 +260,18 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(key, str) or not key.isascii() or not key.replace("-", "").isalnum() or len(key) > 32:
                 raise RequestError(400, "Invalid operation.")
             self.operation(("action:" if path == "/api/action" else "diagnostic:") + key)
+        else:
+            raise RequestError(404, "Page not found.")
+
+    def proxy_route(self, path, data):
+        if self.command == "GET" and path == "/api/proxy":
+            self.operation("proxy:certificate" if self.server.setup_only else "proxy:routes")
+        elif self.command == "POST" and path in ("/api/proxy/test", "/api/proxy/request"):
+            if data.get("agree") is not True:
+                raise RequestError(400, "Confirm the Let's Encrypt subscriber agreement first.")
+            self.operation("proxy:" + path.rsplit("/", 1)[1])
+        elif self.command == "POST" and path == "/api/proxy/routes" and not self.server.setup_only:
+            self.operation("proxy:apply:" + json.dumps(data, separators=(",", ":")))
         else:
             raise RequestError(404, "Page not found.")
 
@@ -284,16 +311,27 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class DashboardServer(ThreadingHTTPServer):
-    def __init__(self, settings, state, ops_socket, assets, *, tls=None):
+    def __init__(self, settings, state, ops_socket, assets, *, tls=None, setup_auth=None):
         address = IPv4Address(settings.get("listen_address", LOOPBACK))
         if tls is None and not address.is_loopback:
             raise ValueError("A dashboard LAN listener requires TLS")
         self.tls = tls
-        self.auth = Passkeys(settings["origin"], state / "auth.json", settings["auth"])
+        self.proxy = bool(settings.get("proxy"))
+        self.setup_only = setup_auth is not None
+        port = settings["port"]
+        if self.setup_only:
+            # Access depends on the listening socket, never the source address or forwarded headers.
+            address = IPv4Address(LOOPBACK)
+            port = settings["proxy"]["setup_port"]
+            self.auth = setup_auth
+            self.origin = dashboard_origin(f"http://localhost:{port}")
+        else:
+            self.auth = Passkeys(settings["origin"], state / "auth.json", settings["auth"], require_code=self.proxy)
+            self.origin = self.auth.origin
         self.assets = {route: ((assets / name).read_bytes(), mime) for route, (name, mime) in ASSETS.items()}
         self.ops_socket = ops_socket
         self.slots = BoundedSemaphore(16)
-        super().__init__((str(address), settings["port"]), Handler)
+        super().__init__((str(address), port), Handler)
 
     def process_request(self, request, client_address):
         if not self.slots.acquire(blocking=False):
@@ -329,7 +367,15 @@ def main():
     tls = dashboard_tls_context(args.settings.parent) if settings.get("tls") else None
     assets = Path(__file__).with_name("dashboard_ui")
     with DashboardServer(settings, args.state, args.ops_socket, assets, tls=tls) as server:
-        server.serve_forever()
+        if server.proxy:
+            with DashboardServer(settings, args.state, args.ops_socket, assets, setup_auth=server.auth) as setup:
+                Thread(target=setup.serve_forever, daemon=True).start()
+                try:
+                    server.serve_forever()
+                finally:
+                    setup.shutdown()
+        else:
+            server.serve_forever()
 
 
 if __name__ == "__main__":

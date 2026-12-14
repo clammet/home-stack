@@ -57,3 +57,11 @@ with Fleet HTTPS and MQTT stopped.
 The Pi 2 emulator reached early Linux startup and stalled at emulated USB
 networking. Physical SD boot, tryboot and valve commissioning remain acceptance
 checks.
+
+## Dashboard web access
+
+Local tests exercised the setup listener, passkey enrollment gate, port and target validation, route conflicts, rejected reloads and recovery. An unprivileged nginx process served synthetic HTTP-01 tokens, rejected a dashboard hostname on the public port, forwarded path prefixes and query strings to a loopback server, and disabled one route while preserving another. This integration test runs when nginx and OpenSSL are available to a non-root user.
+
+A separate local test used Certbot with Pebble, Let's Encrypt's test ACME server. The dry run, issuance and renewal check succeeded. Both HTTPS listeners served a certificate verified against the test CA. No production certificate was requested.
+
+The appliance still needs a MicroOS boot with SELinux enforcing to verify package installation, systemd units and labels. Follow the [dashboard commissioning steps](dashboard.md#use-lets-encrypt-and-publish-selected-apps) to verify public DNS and forwarding, a real trusted passkey enrollment and off-LAN reachability before relying on it.

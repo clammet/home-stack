@@ -85,7 +85,13 @@ def diagnostic(name, units):
     return 200, {"readings": readings}
 
 
-def dispatch(request, config, fleet):
+def dispatch(request, config, fleet, settings=None):
+    if request.startswith("proxy:") and settings and settings.get("proxy"):
+        if __package__:
+            from .proxy import operation
+        else:
+            from proxy import operation
+        return operation(request, settings, config["apps"])
     actions = dict(MAINTENANCE)
     if not config["storage"].get("usb_uuid"):
         del actions["usb-scrub"]
@@ -104,13 +110,14 @@ def dispatch(request, config, fleet):
 
 
 def main():
-    request = sys.stdin.buffer.readline(65)
-    if len(request) > 64 or not request.endswith(b"\n"):
+    limit = 32 * 1024 + 64
+    request = sys.stdin.buffer.readline(limit + 1)
+    if len(request) > limit or not request.endswith(b"\n"):
         return
     try:
         config = json.loads(CONFIG.read_text())
         settings = json.loads(Path(sys.argv[1]).read_text())
-        status, body = dispatch(request[:-1].decode("ascii"), config, settings["fleet"])
+        status, body = dispatch(request[:-1].decode("ascii"), config, settings["fleet"], settings)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         status, body = 503, {"error": "The appliance diagnostics command failed or timed out."}
     print(json.dumps({"status": status, "body": body}))

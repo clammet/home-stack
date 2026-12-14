@@ -252,6 +252,9 @@ def main():
     os.umask(0o077)
     try:
         config = load(args.config_dir / "config.json", args.set)
+        if (config["dashboard"] or {}).get("proxy") and not config["ssh_authorized_keys"]:
+            print("Warning: SSH is disabled. Add an SSH public key before deploying a headless Pi "
+                  "so you can reach the loopback-only certificate setup page.", file=sys.stderr)
         bulk_mib = config["storage"]["nvme_bulk_mib"]
         bulk_uuid = str(uuid.uuid4()) if bulk_mib else None
         if args.render_only:

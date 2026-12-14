@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+from .config import proxy_listeners
 from .pxe_fleet import (FLEET_ARCHIVE, QUADLET, THERMOSTAT_PACKAGE,
                         fleet_ports, fleet_spec, load_image_script, serial_suffix, thermostat_toml)
 from runtime.dashboard_config import TLS_CERTIFICATE, TLS_KEY
@@ -129,6 +130,63 @@ TimeoutStartSec=infinity
               timer("home-stack-usb-scrub", "monthly", 3600), 0o644)
 
 
+def proxy_seed(payload, units):
+    write(payload, "proxy.py", RUNTIME.with_name("proxy.py").read_text())
+    write(units, "home-stack-proxy-policy.service", """[Unit]
+Description=Prepare SELinux for the Home Stack web gateway
+ConditionSecurity=selinux
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+StateDirectory=home-stack-proxy
+StateDirectoryMode=0755
+ExecStart=python3 %E/home-stack/proxy.py policy %E/home-stack-dashboard/settings.json
+ExecStart=chcon -R -t httpd_var_lib_t %S/home-stack-proxy
+ExecStart=setsebool httpd_can_network_connect on
+""", 0o644)
+    write(units, "home-stack-proxy.service", """[Unit]
+Description=Home Stack web gateway
+Requires=home-stack-proxy-policy.service
+After=network.target home-stack-proxy-policy.service
+StartLimitIntervalSec=0
+[Service]
+Type=forking
+StateDirectory=home-stack-proxy
+StateDirectoryMode=0755
+PIDFile=%S/home-stack-proxy/nginx.pid
+ExecStartPre=python3 %E/home-stack/proxy.py prepare %E/home-stack-dashboard/settings.json
+ExecStart=nginx -e stderr -p %S/home-stack-proxy/ -c nginx.conf
+ExecReload=kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+[Install]
+WantedBy=multi-user.target
+""", 0o644)
+    write(units, "home-stack-certificate@.service", """[Unit]
+Description=Home Stack Let's Encrypt %i
+Wants=network-online.target home-stack-proxy.service
+After=network-online.target home-stack-proxy.service
+[Service]
+Type=oneshot
+ExecStart=python3 %E/home-stack/proxy.py %i %E/home-stack-dashboard/settings.json
+TimeoutStartSec=6min
+PrivateTmp=yes
+ProtectHome=yes
+""", 0o644)
+    write(units, "home-stack-certificate@renew.timer",
+          timer("home-stack-certificate@renew", "*-*-* 00,12:00:00", 3600), 0o644)
+    etc = Path(os.sep) / "etc"
+    return f"""systemctl mask nginx.service
+install -m 600 payload/proxy.py {etc / 'home-stack'}/
+"""
+
+
 def dashboard_seed(settings, fleet, payload, units):
     dashboard = payload / "dashboard"
     for name in ("dashboard.py", "dashboard_config.py"):
@@ -144,7 +202,10 @@ def dashboard_seed(settings, fleet, payload, units):
     if tls is not None:
         write(payload, TLS_CERTIFICATE, tls["certificate"].rstrip() + "\n")
         write(payload, TLS_KEY, tls["key"].rstrip() + "\n")
-    write(payload, "dashboard.sysusers", 'u home-stack-dashboard - "Home Stack dashboard"\n', 0o644)
+    users = 'u home-stack-dashboard - "Home Stack dashboard"\n'
+    if settings.get("proxy"):
+        users += 'u home-stack-proxy - "Home Stack nginx worker"\n'
+    write(payload, "dashboard.sysusers", users, 0o644)
     bind_cap = "CAP_NET_BIND_SERVICE" if settings["port"] < 1024 else ""
     write(units, "home-stack-dashboard.service", f"""[Unit]
 Description=Home Stack dashboard
@@ -301,6 +362,9 @@ WantedBy=timers.target
     if dashboard:
         dashboard_install = dashboard_seed(dashboard, pxe_fleet, payload, units)
         enabled.append("home-stack-dashboard.service")
+        if dashboard.get("proxy"):
+            dashboard_install += proxy_seed(payload, units)
+            enabled.extend(["home-stack-proxy.service", "home-stack-certificate@renew.timer"])
     encoded = base64.b64encode(network.encode()).decode()
     packages = "podman python3 health-checker curl bluez"
     if any(a["kind"] in ("immich", "opencloud", "jellyfin", "openwisp", "transmission") for a in apps):
@@ -310,7 +374,10 @@ WantedBy=timers.target
     if nvme_uuid or storage.get("usb_uuid"):
         packages += " btrfsprogs util-linux"
     if dashboard:
-        packages += " 'python3dist(cryptography) >= 40' iproute2 procps"
+        crypto_version = 42 if dashboard.get("proxy") else 40
+        packages += f" 'python3dist(cryptography) >= {crypto_version}' iproute2 procps"
+        if dashboard.get("proxy"):
+            packages += " nginx certbot policycoreutils policycoreutils-python-utils"
         if not (nvme_uuid or storage.get("usb_uuid")):
             packages += " util-linux"
     jellyfin_install = ("install -d -m 755 /etc/home-stack/jellyfin\n"
@@ -401,6 +468,9 @@ printf 'PasswordAuthentication no\\nKbdInteractiveAuthentication no\\nPermitRoot
             script += f"    firewall-offline-cmd --add-port={host}/{protocol}\n"
     if dashboard and not IPv4Address(dashboard["listen_address"]).is_loopback:
         script += f"    firewall-offline-cmd --add-port={dashboard['port']}/tcp\n"
+    if dashboard and dashboard.get("proxy"):
+        for port in proxy_listeners(dashboard):
+            script += f"    firewall-offline-cmd --add-port={port}/tcp\n"
     if config["ssh_authorized_keys"]:
         script += "    firewall-offline-cmd --add-service=ssh\n"
     if pxe_fleet:
