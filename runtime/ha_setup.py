@@ -17,6 +17,10 @@ CLIENT = BASE + "/"
 class SetupError(Exception):
     """Only fixed, nonsecret error codes may be reported outside this module."""
 
+    def __init__(self, code, *, status=None):
+        super().__init__(code)
+        self.status = status
+
 
 class Waiting(Exception):
     pass
@@ -45,7 +49,7 @@ class API:
         try:
             async with self.session.request(method, BASE + path, json=data, headers=headers) as response:
                 if response.status not in (200, 201):
-                    raise SetupError("http_request_failed")
+                    raise SetupError("http_request_failed", status=response.status)
                 return await response.json()
         except SetupError:
             raise
@@ -111,7 +115,13 @@ class Initializer:
             self.state.setdefault(key, {})
 
     async def authenticate(self):
-        onboarding = await self.api.request("GET", "/api/onboarding", authenticated=False)
+        try:
+            onboarding = await self.api.request("GET", "/api/onboarding", authenticated=False)
+        except SetupError as error:
+            if error.status != 404:
+                raise
+            # HA leaves the onboarding views unregistered after a completed setup restarts.
+            onboarding = []
         steps = {step["step"]: step["done"] for step in onboarding}
         if not steps.get("user", True):
             owner = self.spec["owner"]

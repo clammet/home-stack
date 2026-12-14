@@ -62,6 +62,22 @@ class InitializerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.state["refresh_token"], "fake-refresh")
         self.assertEqual(api.token, "fake-token")
 
+    async def test_completed_onboarding_can_resume_after_restart(self):
+        class RestartedAPI(FakeAPI):
+            status = 404
+
+            async def request(self, method, path, data=None, authenticated=True):
+                self.calls.append((method, path, data))
+                raise SetupError("http_request_failed", status=self.status)
+
+        self.init.api = api = RestartedAPI()
+        await self.init.authenticate()
+        self.assertEqual(api.token, "fake-token")
+        self.assertEqual(api.calls, [("GET", "/api/onboarding", None)])
+        api.status = 503
+        with self.assertRaisesRegex(SetupError, "http_request_failed"):
+            await self.init.authenticate()
+
     async def test_preferences_apply_once_and_preserve_later_user_changes(self):
         self.spec["preferences"] = {"core": {"showAdvanced": True}}
         await self.init.preferences()

@@ -6,6 +6,9 @@ Build an ARM64 openSUSE MicroOS appliance for a Raspberry Pi 5 with an NVMe HAT.
 
 ## Build
 
+For Network Install with a small MicroOS image and container pulls on the Pi,
+use [`serve-image.py --network-install` and `setup-appliance.py`](docs/network-install.md#minimal-network-install-with-separate-configuration).
+
 Use Python 3.9 or newer and copy the example into a new private directory.
 
 ```sh

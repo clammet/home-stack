@@ -70,17 +70,18 @@ WantedBy=timers.target
 """
 
 
-def pxe_fleet_seed(config, payload):
+def pxe_fleet_seed(config, payload, bundled):
     write(payload, "fleet.yaml", json.dumps(fleet_spec(config), indent=2) + "\n")
     write(payload, "pxe-fleet.container", QUADLET, 0o644)
     write(payload, "pxe-fleet-load-image.sh", load_image_script(config["pxe_fleet"]["controller_image"]))
-    script = f"""install -d -m 700 /etc/pxe-fleet /var/lib/pxe-fleet
+    script = """install -d -m 700 /etc/pxe-fleet /var/lib/pxe-fleet
 install -d -m 755 /etc/containers/systemd
 install -m 644 payload/pxe-fleet.container /etc/containers/systemd/
 install -m 600 payload/fleet.yaml /etc/pxe-fleet/
 install -m 700 payload/pxe-fleet-load-image.sh /etc/pxe-fleet/load-image.sh
-install -m 600 /run/home-stack-bootstrap/archives/{FLEET_ARCHIVE} /var/lib/pxe-fleet/bootstrap.tar
 """
+    if bundled:
+        script += f"install -m 600 /run/home-stack-bootstrap/archives/{FLEET_ARCHIVE} /var/lib/pxe-fleet/bootstrap.tar\n"
     thermostat = config["pxe_fleet"]["thermostat"]
     if thermostat is not None:
         write(payload, "thermostat.toml", thermostat_toml(config))
@@ -271,7 +272,7 @@ install -m 640 -g home-stack-dashboard payload/dashboard.json {target}/settings.
 """
 
 
-def render(config, destination, *, nvme_uuid=None):
+def render(config, destination, *, nvme_uuid=None, bundled=True):
     root = Path(destination)
     root.mkdir(parents=True, mode=0o700)
     root.chmod(0o700)
@@ -312,6 +313,7 @@ dns-priority=-100
     shutil.copyfile(RUNTIME.with_name("ha_setup.py"), payload / "ha_setup.py")
     shutil.copyfile(RUNTIME.with_name("images.py"), payload / "images.py")
     shutil.copyfile(RUNTIME.with_name("storage.py"), payload / "storage.py")
+    shutil.copyfile(RUNTIME.with_name("web.py"), payload / "web.py")
     if jellyfin:
         for name in ("ffmpeg", "ffprobe"):
             write(payload, f"jellyfin/{name}", (RUNTIME.parent / "jellyfin" / name).read_text(), 0o755)
@@ -397,28 +399,39 @@ mountpoint -q /var || mount /var
 mountpoint -q /usr/local || mount /usr/local
 install -d -m 700 /etc/home-stack /var/lib/home-stack
 install -m 600 payload/config.json payload/*.env /etc/home-stack/
-install -m 644 payload/controller.py payload/ha_setup.py payload/images.py payload/storage.py /etc/home-stack/
+install -m 644 payload/controller.py payload/ha_setup.py payload/images.py payload/storage.py payload/web.py /etc/home-stack/
 {jellyfin_install}{dashboard_install}install -m 644 payload/units/* /etc/systemd/system/
 printf '%s\\n' {shlex.quote(config['hostname'])} > /etc/hostname
 ln -snf {shlex.quote('/usr/share/zoneinfo/' + config['timezone'])} /etc/localtime
+"""
 
+    if any(a["kind"] == "pihole" for a in apps):
+        # Pi-hole publishes host port 53. Aardvark needs a separate listener
+        # for container names on the OpenWISP and Immich bridges.
+        write(payload, "podman-dns.conf", "[network]\ndns_bind_port = 1053\n", 0o644)
+        script += "install -Dm644 payload/podman-dns.conf /etc/containers/containers.conf.d/90-home-stack-dns.conf\n"
+
+    if bundled:
+        script += """
 # Keep container archives out of Combustion's RAM copy.
 mkdir -p /run/home-stack-bootstrap
 mount -o ro,nosuid,nodev,noexec /dev/disk/by-label/combustion /run/home-stack-bootstrap
 trap 'umount /run/home-stack-bootstrap' EXIT
 """
-    for app in apps:
-        name = app["name"]
-        script += f"install -d -m 700 /var/lib/home-stack/{name}\n"
-        for component in image_references(app):
-            archive = deployment_name(app, component)
-            target = "bootstrap.tar" if component == "server" else "bootstrap-" + component + ".tar"
-            script += f"install -m 600 /run/home-stack-bootstrap/archives/{archive}.tar /var/lib/home-stack/{name}/{target}\n"
+        for app in apps:
+            name = app["name"]
+            script += f"install -d -m 700 /var/lib/home-stack/{name}\n"
+            for component in image_references(app):
+                archive = deployment_name(app, component)
+                target = "bootstrap.tar" if component == "server" else "bootstrap-" + component + ".tar"
+                script += f"install -m 600 /run/home-stack-bootstrap/archives/{archive}.tar /var/lib/home-stack/{name}/{target}\n"
     if pxe_fleet:
-        script += pxe_fleet_seed(config, payload)
-    script += f"""umount /run/home-stack-bootstrap
+        script += pxe_fleet_seed(config, payload, bundled)
+    if bundled:
+        script += """umount /run/home-stack-bootstrap
 trap - EXIT
-mkdir -p /etc/systemd/resolved.conf.d /etc/NetworkManager/conf.d
+"""
+    script += f"""mkdir -p /etc/systemd/resolved.conf.d /etc/NetworkManager/conf.d
 printf '[Resolve]\\nDNSStubListener=no\\n' > /etc/systemd/resolved.conf.d/home-stack.conf
 printf '[main]\\ndns=default\\n' > /etc/NetworkManager/conf.d/home-stack.conf
 ln -snf /run/NetworkManager/resolv.conf /etc/resolv.conf
@@ -499,9 +512,16 @@ mkdir -p /etc/systemd/journald.conf.d /etc/systemd/coredump.conf.d
 install -m 644 payload/journald.conf /etc/systemd/journald.conf.d/90-home-stack.conf
 systemctl mask rsyslog.service syslog-ng.service syslog.service auditd.service
 printf '[Coredump]\\nStorage=none\\nProcessSizeMax=0\\n' > /etc/systemd/coredump.conf.d/90-home-stack.conf
-install -m 700 payload/clean-seed.sh /etc/home-stack/clean-seed.sh
+"""
+    if bundled:
+        script += """install -m 700 payload/clean-seed.sh /etc/home-stack/clean-seed.sh
 systemctl enable home-stack-seed-cleanup.service
 """
+        seed_cleanup(payload, units)
+    write(root, "script", script, 0o700)
+
+
+def seed_cleanup(payload, units):
     write(units, "home-stack-seed-cleanup.service", """[Unit]
 Description=Remove first-boot secrets and archives from seed
 After=first-boot-complete.target home-stack.service
@@ -530,4 +550,3 @@ trap 'umount /run/home-stack-seed' EXIT
 rm -rf /run/home-stack-seed/combustion /run/home-stack-seed/archives
 sync
 """, 0o700)
-    write(root, "script", script, 0o700)

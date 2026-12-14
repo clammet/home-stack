@@ -1,0 +1,14 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+install -Dm755 fetch-key /etc/home-stack-bootstrap/fetch-key
+install -Dm600 server /etc/home-stack-bootstrap/server
+install -Dm644 home-stack-bootstrap.service /etc/systemd/system/home-stack-bootstrap.service
+install -Dm600 wired.nmconnection /etc/NetworkManager/system-connections/home-stack-bootstrap.nmconnection
+install -Dm644 ssh.conf /etc/ssh/sshd_config.d/01-home-stack-bootstrap.conf
+install -Dm644 preset /etc/systemd/system-preset/00-home-stack-bootstrap.preset
+install -Dm644 dracut.conf /etc/dracut.conf.d/90-home-stack-storage.conf
+printf '%s\n' home-stack-setup > /etc/hostname
+systemctl disable transactional-update.timer
+systemctl enable NetworkManager.service NetworkManager-wait-online.service sshd.service home-stack-bootstrap.service

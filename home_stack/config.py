@@ -154,9 +154,14 @@ def proxy_config(value, origin, tls):
 def dashboard_config(value, network):
     if value is None:
         return None
-    if not isinstance(value, dict) or set(value) - {"origin", "port", "auth", "tls", "listen_address", "proxy"}:
-        raise ValueError("dashboard must specify origin and may specify port, auth, tls, listen_address and proxy")
+    if not isinstance(value, dict) or set(value) - {
+        "origin", "port", "auth", "tls", "listen_address", "proxy", "user_verification",
+    }:
+        raise ValueError("dashboard must specify origin and may specify port, auth, tls, listen_address, proxy and user_verification")
     origin = dashboard_origin(value.get("origin"))
+    verification = value.get("user_verification", "required")
+    if verification not in ("required", "preferred"):
+        raise ValueError("dashboard.user_verification must be required or preferred")
     tls = value.get("tls")
     default_port, default_address = DEFAULT_PORT, LOOPBACK
     if tls is not None:
@@ -187,7 +192,7 @@ def dashboard_config(value, network):
     if value.get("auth") is not None:
         validate_dashboard_auth(value["auth"], origin.hostname)
     settings = {"origin": value["origin"], "port": port, "auth": value.get("auth"),
-                "tls": tls, "listen_address": str(address)}
+                "tls": tls, "listen_address": str(address), "user_verification": verification}
     if value.get("proxy") is not None:
         if str(address) != LOOPBACK:
             raise ValueError("dashboard.proxy requires the default loopback listener")

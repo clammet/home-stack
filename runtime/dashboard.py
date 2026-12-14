@@ -68,10 +68,11 @@ def expire(entries, maximum):
 
 
 class Passkeys:
-    def __init__(self, origin, path, seed, *, require_code=False):
+    def __init__(self, origin, path, seed, *, require_code=False, user_verification="required"):
         self.path = path
         self.origin = dashboard_origin(origin)
         self.rp_id = self.origin.hostname
+        self.user_verification = UserVerificationRequirement(user_verification)
         self.cookie = "__Host-home-stack" if self.origin.scheme == "https" else "home-stack"
         self.fido = Fido2Server({"id": self.rp_id, "name": "Home Stack"},
                                attestation=AttestationConveyancePreference.NONE,
@@ -117,7 +118,7 @@ class Passkeys:
                     user_verification=UserVerificationRequirement.REQUIRED)
             else:
                 options, state = self.fido.authenticate_begin(
-                    [self.credential], user_verification=UserVerificationRequirement.REQUIRED)
+                    [self.credential], user_verification=self.user_verification)
             expire(self.pending, 64)
             token = secrets.token_urlsafe(32)
             self.pending[token] = (time.monotonic() + CHALLENGE_SECONDS, (registering, state, user_id))
@@ -326,7 +327,8 @@ class DashboardServer(ThreadingHTTPServer):
             self.auth = setup_auth
             self.origin = dashboard_origin(f"http://localhost:{port}")
         else:
-            self.auth = Passkeys(settings["origin"], state / "auth.json", settings["auth"], require_code=self.proxy)
+            self.auth = Passkeys(settings["origin"], state / "auth.json", settings["auth"], require_code=self.proxy,
+                                 user_verification=settings.get("user_verification", "required"))
             self.origin = self.auth.origin
         self.assets = {route: ((assets / name).read_bytes(), mime) for route, (name, mime) in ASSETS.items()}
         self.ops_socket = ops_socket

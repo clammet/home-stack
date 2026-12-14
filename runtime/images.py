@@ -1,9 +1,12 @@
 """Deployment contracts shared by the builder and standalone controller."""
 
+import re
+
 # Dependencies from Immich v3.3.5's release compose file. Database majors must
 # only change through an explicit migration, never by following a latest tag.
-IMMICH_DATABASE = "ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0@sha256:bcf63357191b76a916ae5eb93464d65c07511da41e3bf7a8416db519b40b1c23"
-IMMICH_REDIS = "docker.io/valkey/valkey:9@sha256:c123e3715db63d06d4ad6964884037aa0d5d4d703939b9929954112889708e1d"
+# PostgreSQL 14 with VectorChord 0.4.3 and pgvectors 0.2.0, and Valkey 9.
+IMMICH_DATABASE = "ghcr.io/immich-app/postgres@sha256:bcf63357191b76a916ae5eb93464d65c07511da41e3bf7a8416db519b40b1c23"
+IMMICH_REDIS = "docker.io/valkey/valkey@sha256:c123e3715db63d06d4ad6964884037aa0d5d4d703939b9929954112889708e1d"
 
 
 OPENWISP_RELEASE_REPOSITORY = "ghcr.io/clammet/openwisp-container"
@@ -22,6 +25,15 @@ def openwisp_release_version(versions):
     return versions[0]
 
 
+def digest_reference(reference):
+    # Preserve existing settings copied from Compose, where a tag may precede
+    # the digest. The digest identifies the image and Skopeo requires it alone.
+    if not isinstance(reference, str):
+        return reference
+    return re.sub(r"(/[^/:@]+):[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}(?=@sha256:[0-9a-f]{64}$)",
+                  r"\1", reference)
+
+
 def image_references(app):
     if app["kind"] == "openwisp":
         return {**openwisp_application_images(app),
@@ -36,8 +48,9 @@ def image_references(app):
         if not app["image"].startswith(prefix) or "@" in app["image"]:
             raise ValueError("Custom or digest-pinned Immich images require settings.machine_learning_image")
         worker = "ghcr.io/immich-app/immich-machine-learning:" + app["image"][len(prefix):]
-    return {"server": app["image"], "machine-learning": worker,
-            "database": settings["database_image"], "redis": settings["redis_image"]}
+    return {"server": digest_reference(app["image"]), "machine-learning": digest_reference(worker),
+            "database": digest_reference(settings["database_image"]),
+            "redis": digest_reference(settings["redis_image"])}
 
 
 def deployment_name(app, component):

@@ -2,13 +2,18 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
 if __package__:
-    from .controller import CONFIG
+    from .controller import CONFIG, ROOT
+    from .storage import StorageUnavailable, child_path
+    from .web import appliance_ipv4, web_endpoints
 else:
-    from controller import CONFIG
+    from controller import CONFIG, ROOT
+    from storage import StorageUnavailable, child_path
+    from web import appliance_ipv4, web_endpoints
 
 MAINTENANCE = {
     "reconcile": "home-stack.service",
@@ -16,6 +21,7 @@ MAINTENANCE = {
     "os-update": "home-stack-os-update.service",
     "usb-scrub": "home-stack-usb-scrub.service",
 }
+WEB_PATHS = {"pihole": "/admin/", "openwisp": "/admin/", "transmission": "/transmission/web/"}
 
 
 def run(*args, timeout=5):
@@ -45,7 +51,49 @@ def overview(config, actions, fleet):
     else:
         report, message = status_report(result)
     return {"hostname": config["hostname"], "report": report, "message": message,
+            "app_links": app_links(config, report) if report else {},
             "actions": actions, "units": units}
+
+
+def opencloud_url(name, generation):
+    # OpenCloud keeps the canonical origin with each generation, including
+    # when the LAN address changes after deployment.
+    if not re.fullmatch(r"gen-[a-f0-9]{32}", generation):
+        return None
+    try:
+        path = child_path(ROOT, Path(name) / generation / "server.env")
+        with path.open() as environment:
+            line = environment.readline(512).strip()
+    except (OSError, StorageUnavailable):
+        return None
+    if re.fullmatch(r"OC_URL=https://[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?/?", line):
+        return line.removeprefix("OC_URL=").rstrip("/") + "/"
+    return None
+
+
+def app_links(config, report):
+    endpoints = web_endpoints(config["apps"])
+    try:
+        lan_host = appliance_ipv4(config["network"])
+    except OSError:
+        lan_host = None
+    links = {}
+    for app in config["apps"]:
+        name, kind = app["name"], app["kind"]
+        status = report["apps"].get(name, {})
+        if name not in endpoints or not status.get("healthy") or not status.get("active"):
+            continue
+        if kind == "opencloud":
+            url = opencloud_url(name, status["active"]["data"])
+            if url:
+                links[name] = url
+            continue
+        host = app["settings"]["domain"] if kind == "openwisp" else lan_host
+        if host:
+            scheme, port = endpoints[name]
+            authority = host if port == (443 if scheme == "https" else 80) else f"{host}:{port}"
+            links[name] = f"{scheme}://{authority}{WEB_PATHS.get(kind, '/')}"
+    return links
 
 
 def status_report(result):

@@ -176,6 +176,15 @@ def requirements():
         raise ValueError("Missing build tools: " + ", ".join(missing))
 
 
+def bundle_dashboard_dependency(provisioning, workspace):
+    wheel = workspace / FIDO2_WHEEL
+    download(FIDO2_URL, wheel)
+    if checksum(wheel) != FIDO2_SHA256:
+        raise ValueError("Dashboard FIDO2 dependency SHA-256 mismatch")
+    with ZipFile(wheel) as package:
+        package.extractall(provisioning / "payload" / "dashboard")
+
+
 def bundle_containers(config, archives):
     containers = {}
     for app in config["apps"]:
@@ -307,12 +316,7 @@ def main():
             combustion = workspace / "combustion"
             render(config, combustion, nvme_uuid=bulk_uuid)
             if config["dashboard"]:
-                wheel = workspace / FIDO2_WHEEL
-                download(FIDO2_URL, wheel)
-                if checksum(wheel) != FIDO2_SHA256:
-                    raise ValueError("Dashboard FIDO2 dependency SHA-256 mismatch")
-                with ZipFile(wheel) as package:
-                    package.extractall(combustion / "payload" / "dashboard")
+                bundle_dashboard_dependency(combustion, workspace)
             archives = workspace / "archives"
             archives.mkdir()
             containers = bundle_containers(config, archives)

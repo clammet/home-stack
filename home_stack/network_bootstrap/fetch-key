@@ -1,0 +1,16 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+read -r origin expected < /etc/home-stack-bootstrap/server
+install -d -m 700 /var/lib/home-stack-bootstrap /root/.ssh
+download=$(mktemp /root/.ssh/.home-stack-commissioning.XXXXXX)
+trap 'rm -f -- "$download"' EXIT
+curl --noproxy '*' --fail --silent --show-error --max-time 15 --max-filesize 4096 \
+    --user-agent HomeStackBootstrap/1 --output "$download" "$origin/ssh"
+printf '%s  %s\n' "$expected" "$download" | sha256sum --check --status
+mv -f -- "$download" /root/.ssh/authorized_keys.commissioning
+if command -v restorecon >/dev/null; then
+    restorecon -RF /root/.ssh
+fi
+touch /var/lib/home-stack-bootstrap/enrolled

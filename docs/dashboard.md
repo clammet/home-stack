@@ -4,6 +4,8 @@ MicroOS runs the dashboard directly as the `home-stack-dashboard.service` system
 
 The dashboard shows live app health and deployment generations, recorded faults, bulk storage, and Home Assistant setup progress. It can also show PXE Fleet's service status when Fleet is enabled. Diagnostics cover the host and disks, container state, network interfaces and routes, timers, and the current boot's maintenance journal. Journal entries follow the appliance's existing logging settings.
 
+**Open** links on healthy web applications use the Pi's LAN address and each app's published port, or the app's configured hostname when it requires one. The links work from clients that can reach those addresses. **Web access** lists the HTTPS routes you enable when the optional proxy is configured.
+
 The maintenance controls queue the existing recovery, container update, and MicroOS update services. The USB scrub control appears when a USB mirror is configured. An accepted request is queued in systemd. Use **Refresh status** to see the service state and **Maintenance journal** to inspect the result.
 
 ## Use Let's Encrypt and publish selected apps
@@ -99,6 +101,8 @@ With TLS configured, the service listens on the IPv4 address in `network.address
 ### Use an existing reverse proxy or SSH tunnel
 
 Omit `tls` to keep an HTTP listener on loopback. For a local HTTPS reverse proxy, set `origin` to the browser-facing HTTPS URL and forward to `http://127.0.0.1:8765` with the original `Host` and `Origin` headers. The optional `dashboard.port` setting changes the backend port. For an SSH tunnel, set `origin` to `http://localhost:8765` and run `ssh -N -L localhost:8765:127.0.0.1:8765 root@<pi-address>`.
+
+The dashboard requires device verification at sign-in by default. Set `dashboard.user_verification` to `"preferred"` to accept a signed passkey response with user presence even if the passkey provider skips device verification. The passkey provider can still prompt to verify you. Enrollment always requires device verification.
 
 ## Reuse the passkey on a new deployment
 

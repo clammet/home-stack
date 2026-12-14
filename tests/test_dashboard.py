@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from home_stack.config import load
 from home_stack.provision import render
-from runtime.dashboard_ops import dispatch, status_report
+from runtime.dashboard_ops import app_links, dispatch, status_report
 
 
 class DashboardConfigTests(unittest.TestCase):
@@ -99,6 +99,36 @@ class DashboardConfigTests(unittest.TestCase):
 
 
 class DashboardOperationTests(unittest.TestCase):
+    def test_app_links_follow_active_web_apps_and_their_canonical_addresses(self):
+        config = load(overrides=['network.address="192.0.2.20/24"', 'network.gateway="192.0.2.1"',
+                                 'storage.nvme_bulk_mib=512', "apps=" + json.dumps([
+            {"name": "dns", "kind": "pihole", "settings": {"admin_password": "test-password", "web_port": 8081}},
+            {"name": "ha", "kind": "homeassistant"},
+            {"name": "files", "kind": "opencloud"},
+            {"name": "network", "kind": "openwisp", "settings": {"domain": "wisp.example.net"}},
+            {"name": "downloads", "kind": "transmission", "bulk_pool": "nvme"},
+            {"name": "photos", "kind": "immich"},
+            {"name": "broker", "kind": "mosquitto", "settings": {"users": [
+                {"username": "test", "password": "test-only"}]}},
+        ])])
+        generation = "gen-" + "1" * 32
+        ready = {"healthy": True, "active": {"data": generation}}
+        report = {"apps": dict.fromkeys(("dns", "ha", "files", "network", "downloads", "broker"), ready)}
+        report["apps"]["photos"] = {"healthy": False, "active": None}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            data = root / "files" / generation
+            data.mkdir(parents=True)
+            (data / "server.env").write_text("OC_URL=https://files.example.net:9200\nIDM_ADMIN_PASSWORD=test-only\n")
+            with patch("runtime.dashboard_ops.ROOT", root):
+                self.assertEqual(app_links(config, report), {
+                    "dns": "http://192.0.2.20:8081/admin/",
+                    "ha": "http://192.0.2.20:8123/",
+                    "files": "https://files.example.net:9200/",
+                    "network": "https://wisp.example.net:8443/admin/",
+                    "downloads": "http://192.0.2.20:9091/transmission/web/",
+                })
+
     def test_controller_fault_exit_can_still_provide_status(self):
         report = {"faults": {"pihole:runtime": "Probe failed"}, "apps": {}, "storage": {}}
         result = subprocess.CompletedProcess(["controller", "status"], 1, stdout=json.dumps(report))
@@ -151,9 +181,9 @@ class DashboardPasskeyTests(unittest.TestCase):
             restored = Passkeys(origin, root / "restored.json", export)
             self.assertEqual(json.loads((root / "restored.json").read_text()), export)
 
-            def assertion(options, assertion_origin):
+            def assertion(options, assertion_origin, assertion_flags=flags):
                 client = CollectedClientData.create("webauthn.get", options["publicKey"]["challenge"], assertion_origin)
-                auth_data = AuthenticatorData.create(rp_hash, flags, 1)
+                auth_data = AuthenticatorData.create(rp_hash, assertion_flags, 1)
                 signature = private_key.sign(auth_data + client.hash, ec.ECDSA(hashes.SHA256()))
                 return {**descriptor, "response": {
                     "clientDataJSON": websafe_encode(client), "authenticatorData": websafe_encode(auth_data),
@@ -163,6 +193,9 @@ class DashboardPasskeyTests(unittest.TestCase):
             with self.assertRaises(RequestError):
                 restored.complete(options["flow"], assertion(options, "https://other.example.net"))
             options = restored.begin()
+            with self.assertRaises(RequestError):
+                restored.complete(options["flow"], assertion(options, origin, AuthenticatorData.FLAG.UP))
+            options = restored.begin()
             response = assertion(options, origin)
             token = restored.complete(options["flow"], response)
             self.assertTrue(restored.signed_in(token))
@@ -170,3 +203,16 @@ class DashboardPasskeyTests(unittest.TestCase):
                 restored.complete(options["flow"], response)
             restored.sign_out(token)
             self.assertFalse(restored.signed_in(token))
+
+            preferred = Passkeys(origin, root / "preferred.json", export, user_verification="preferred")
+            options = preferred.begin()
+            self.assertEqual(options["publicKey"]["userVerification"], "preferred")
+            with self.assertRaises(RequestError):
+                preferred.complete(options["flow"], assertion(options, origin, 0))
+            options = preferred.begin()
+            token = preferred.complete(options["flow"], assertion(options, origin, AuthenticatorData.FLAG.UP))
+            self.assertTrue(preferred.signed_in(token))
+
+            enrolling = Passkeys(origin, root / "enrolling.json", None, user_verification="preferred")
+            options = enrolling.begin()
+            self.assertEqual(options["publicKey"]["authenticatorSelection"]["userVerification"], "required")

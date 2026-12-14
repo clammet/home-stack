@@ -26,7 +26,8 @@ class ImmichConfigurationTests(unittest.TestCase):
         refs = image_references(app)
         self.assertEqual(refs['server'], 'ghcr.io/immich-app/immich-server:release')
         self.assertEqual(refs['machine-learning'], 'ghcr.io/immich-app/immich-machine-learning:release')
-        self.assertIn('vectorchord', refs['database'])
+        self.assertTrue(refs['database'].startswith('ghcr.io/immich-app/postgres@sha256:'))
+        self.assertTrue(refs['redis'].startswith('docker.io/valkey/valkey@sha256:'))
         self.assertTrue(app['auto_update'])
         self.assertIsNone(app['setup'])
         env = environment(config, app)
@@ -43,6 +44,13 @@ class ImmichConfigurationTests(unittest.TestCase):
         app = configuration(image=digest, settings={
             'machine_learning_image': 'ghcr.io/immich-app/immich-machine-learning@sha256:' + 'b' * 64})['apps'][0]
         self.assertEqual(image_references(app)['server'], digest)
+
+    def test_legacy_dependency_reference_keeps_registry_port_and_digest(self):
+        digest = '@sha256:' + 'a' * 64
+        app = configuration(settings={
+            'database_image': 'registry.example.com:5000/immich/postgres:14' + digest,
+        })['apps'][0]
+        self.assertEqual(image_references(app)['database'], 'registry.example.com:5000/immich/postgres' + digest)
 
     def test_rejects_broken_mount_connections_ports_and_configuration(self):
         for values in (

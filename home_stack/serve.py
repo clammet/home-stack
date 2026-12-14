@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import secrets
 import socket
+import subprocess
 from urllib.parse import urlsplit
 
 from .catalog import entry
@@ -179,27 +180,68 @@ def make_handler(allowed):
     return Handler
 
 
+def network_handler(base, digest, origin, state):
+    from .netinstall import prepare
+
+    image, info, public = prepare(base, digest, origin, state)
+    asset = f"/microos-network-setup-{info['sha256'][:12]}.img.xz"
+    identity = fingerprint(image)
+    item = {"name": "MicroOS Network Setup (Pi 5)", "description": "MicroOS NVMe installer and SSH commissioning",
+            "icon": origin + "/icon.svg", "url": origin + asset, "extract_size": info["extract_size"],
+            "extract_sha256": info["extract_sha256"], "image_download_size": identity[2],
+            "release_date": datetime.fromtimestamp(image.stat().st_mtime).date().isoformat(),
+            "devices": ["pi5"], "init_format": "none"}
+    catalogue = {"imager": {"devices": [{"name": "Raspberry Pi 5", "tags": ["pi5"]}]}, "os_list": [item]}
+    allowed = {asset: Resource(image, "application/octet-stream", '"' + info["sha256"] + '"', identity[2], identity)}
+    for path, data, mime in (("/a.json", json.dumps(catalogue).encode(), "application/json"),
+                             ("/icon.svg", ICON, "image/svg+xml"), ("/ssh", public, "text/plain")):
+        allowed[path] = Resource(data, mime, '"' + hashlib.sha256(data).hexdigest() + '"', len(data))
+
+    class Handler(make_handler(allowed)):
+        def do_GET(self):
+            super().do_GET()
+            if self.path == "/ssh" and self.headers.get("User-Agent") == "HomeStackBootstrap/1":
+                print(f"MicroOS first boot requested its SSH key from {self.client_address[0]}", flush=True)
+
+    return Handler
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", type=Path, help="The .img or .img.xz to serve; no directory is exposed")
     parser.add_argument("--bind", help="Mac's LAN IPv4 address; default: routing-table address")
-    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--port", type=int)
     parser.add_argument("--token-file", type=Path, default=Path("build/image-server.token"), help="Saved private URL token, reused across server restarts")
+    parser.add_argument("--network-install", action="store_true",
+                        help="Prepare and serve a small NVMe installer from a verified, bootable Pi 5 MicroOS base")
+    parser.add_argument("--base-sha256", help="Trusted input SHA-256 for network install; defaults to the adjacent .sha256 file")
+    parser.add_argument("--state-dir", type=Path, default=Path("build/network-install"), help="Installer cache and commissioning SSH key")
     args = parser.parse_args()
     try:
+        os.umask(0o077)
         bind = str(ipaddress.IPv4Address(args.bind or detect_address()))
         address = ipaddress.IPv4Address(bind)
         if address.is_unspecified or address.is_multicast:
             raise ValueError("Bind to a specific LAN address or 127.0.0.1")
-        if not 1 <= args.port <= 65535:
+        port = args.port if args.port is not None else (8000 if args.network_install else 8080)
+        if not 1 <= port <= 65535:
             raise ValueError("Port must be between 1 and 65535")
         image = args.image.resolve(strict=True)
+        origin = f"http://{bind}:{port}"
+        if args.network_install:
+            expected = args.base_sha256 or image.with_suffix(image.suffix + ".sha256").read_text()
+            handler = network_handler(image, expected, origin, args.state_dir)
+            with ThreadingHTTPServer((bind, port), handler) as server:
+                print(f"Catalogue: {origin}/a.json", flush=True)
+                print("Keep this server running until MicroOS fetches its commissioning key.", flush=True)
+                server.serve_forever()
+            return
         token = load_token(args.token_file)
-        base_url = f"http://{bind}:{args.port}/{token}"
+        base_url = f"{origin}/{token}"
         release_date = datetime.fromtimestamp(image.stat().st_mtime).date().isoformat()
         print("Hashing the image for Imager verification; large raw images can take a moment.", flush=True)
         allowed = resources(image, base_url, release_date)
-        with ThreadingHTTPServer((bind, args.port), make_handler(allowed)) as server:
+        with ThreadingHTTPServer((bind, port), make_handler(allowed)) as server:
             print(f"Catalogue: {base_url}/os_list.json", flush=True)
             print(f"Desktop Imager: rpi-imager --repo {base_url}/os_list.json", flush=True)
             print("HTTP is plaintext: use a trusted LAN. Only this image, its checksum, icon and catalogue are served.", flush=True)
@@ -207,7 +249,7 @@ def main():
             server.serve_forever()
     except KeyboardInterrupt:
         print("Image server stopped.")
-    except (ValueError, OSError, lzma.LZMAError) as error:
+    except (ValueError, OSError, lzma.LZMAError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Image server failed: {error}\n")
 
 

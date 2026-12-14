@@ -4,7 +4,51 @@
 
 Raspberry Pi documents [HTTP boot](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html#http-boot), which requires Ethernet and can launch embedded Imager. The firmware downloads a boot filesystem (`boot.img` and `boot.sig`); Imager then downloads an OS disk image. Our `.img` is the latter, not a replacement for the firmware's `boot.img`.
 
-## Suggested route
+## Minimal network install with separate configuration
+
+Run the installer server from the checkout. Use a verified MicroOS Raspberry Pi
+image that has already booted from NVMe on your Pi. Provide its trusted SHA-256
+in the adjacent `.sha256` file or as `--base-sha256`.
+
+```sh
+python3 serve-image.py --network-install dist/microos-pi5-nvme-test-20261207.img.xz
+```
+
+macOS uses Lima to repackage the image. Linux needs `python3`, `sfdisk`,
+`blkid`, `mkfs.ext4`, `mtools`, `xz`, `zstd`, `lsinitrd`, `cpio`, `btrfs`,
+and `sudo` access to mount and update the image. The installer reuses the tested
+U-Boot binary, adds a 32 MiB Combustion partition, and disables KIWI's early
+resize hook so the setup script can size the NVMe after MicroOS boots. The
+installer and commissioning SSH key are cached in ignored `build/network-install/`. Use `--bind` to
+select the Mac interface if the printed address is unreachable from the Pi.
+The server publishes the installer, catalogue, icon, and commissioning public
+key. The private Home Stack configuration stays on the workstation.
+
+1. Start Network Install and enter the printed `/a.json` address in Imager's
+   custom repository field. Select **MicroOS Network Setup (Pi 5)** and write to
+   the intended NVMe, which erases it. Boot normally with Ethernet connected.
+   The installer enables SSH as `root` and fetches the pinned commissioning
+   key. The image server prints the Pi's address when it requests the key.
+2. Run the setup command from the workstation with the Pi's address and your
+   private configuration directory.
+
+   ```sh
+   python3 setup-appliance.py --host 192.0.2.10 --config-dir ../my-private-appliance
+   ```
+
+   Check the SSH host key on first connection. The script sizes the running
+   NVMe according to `image_size_mib` and `storage.nvme_bulk_mib`, sends the
+   rendered configuration over SSH, and stages it in a MicroOS snapshot. On
+   success it reboots the Pi, which pulls the app images. The final hostname and
+   SSH authorized keys come from the private configuration. If a reflash changes
+   the host key, remove that Pi's old entry from `build/network-install/known_hosts`
+   after confirming the reinstall, then accept the new key.
+
+The setup command expects the compact installer created by `--network-install`.
+It can retry an interrupted disk expansion with the same sizes. If the kernel
+asks for a reboot to see a changed partition table, reboot and rerun setup.
+
+## Network install with bundled containers
 
 1. Qualify MicroOS NVMe boot using [the device checklist](pi5-boot.md).
 2. Start the local server below, or host the personalized `.img`/`.img.xz` and catalogue on a private HTTPS server reachable by the Pi. Keep the image private: it contains credentials and initial configuration.

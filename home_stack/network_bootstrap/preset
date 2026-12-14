@@ -1,0 +1,5 @@
+enable home-stack-bootstrap.service
+enable sshd.service
+enable NetworkManager.service
+enable NetworkManager-wait-online.service
+disable transactional-update.timer

@@ -1,5 +1,6 @@
 import copy
 import json
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -81,6 +82,31 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual((self.app.data(old) / 'database').read_text(), 'old')
         self.assertEqual(self.app.state['active']['image'], 'new')
         self.assertIsNone(self.app.state['pending'])
+
+    def test_home_assistant_recreates_when_a_configured_serial_device_appears(self):
+        config = copy.deepcopy(self.config)
+        ha = next(app for app in config['apps'] if app['kind'] == 'homeassistant')
+        ha['setup'] = {'integrations': [{'steps': {
+            'user': {'serial_by_id': 'test-radio'},
+            'manual_port_config': {'serial_by_id': 'test-radio'},
+        }}]}
+        app = runtime.App(config, ha, self.root)
+        generation = {'image': 'test-image', 'data': 'gen-' + '1' * 32}
+        app.data(generation).mkdir()
+        info = {'State': {'Running': True}, 'Image': 'test-image',
+                'Mounts': [{'Source': str(app.data(generation)), 'Destination': '/config'}]}
+        serial = self.root / 'serial'
+        serial.mkdir()
+        adapter = serial / 'test-radio'
+        device = Path(os.devnull).resolve()
+        with patch.object(runtime, 'SERIAL_BY_ID', serial), patch.object(app, 'inspect', return_value=info):
+            self.assertTrue(app.matches(generation))
+            adapter.symlink_to(device)
+            self.assertFalse(app.matches(generation))
+            app.start(generation)
+            self.assertIn(f'{device}:{adapter}:rw', runtime.command.call_args.args)
+            info['Mounts'].append({'Source': str(device), 'Destination': str(adapter)})
+            self.assertTrue(app.matches(generation))
 
     def test_failed_migration_restores_previous_data(self):
         self.app.deploy('old')

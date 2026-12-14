@@ -25,16 +25,19 @@ if __package__:
     from .images import (OPENWISP_ROLES, deployment_name, image_references, jellyfin_ports,
                          openwisp_release_version, transmission_ports)
     from .storage import Storage, StorageUnavailable, child_path
+    from .web import appliance_ipv4
 else:
     from images import (OPENWISP_ROLES, deployment_name, image_references, jellyfin_ports,
                         openwisp_release_version, transmission_ports)
     from storage import Storage, StorageUnavailable, child_path
+    from web import appliance_ipv4
 
 ROOT = Path("/var/lib/home-stack")
 CONFIG = Path("/etc/home-stack/config.json")
 CANARY = "home-stack-health.test"
 CANARY_IP = "192.0.2.1"
 TRANSMISSION_MEDIA_PATH = "/media/transmission"
+SERIAL_BY_ID = Path(os.sep, "dev", "serial", "by-id")
 
 
 def image_ids(image):
@@ -225,6 +228,21 @@ class App:
             result.append((bulk, "/bulk", "Z"))
         return result
 
+    def serial_mounts(self):
+        setup = self.app.get("setup")
+        if self.app["kind"] != "homeassistant" or not setup:
+            return []
+        names = {values["serial_by_id"] for integration in setup.get("integrations", [])
+                 for values in integration["steps"].values() if "serial_by_id" in values}
+        mounts = []
+        for name in sorted(names):
+            target = SERIAL_BY_ID / name
+            source = target.resolve()
+            if source.is_char_device():
+                # Follow the host symlink while keeping its stable name in HA.
+                mounts.append((source, str(target), "rw"))
+        return mounts
+
     def inspect(self, name=None):
         try:
             return json.loads(command("podman", "container", "inspect", name or self.name, timeout=30))[0]
@@ -233,7 +251,7 @@ class App:
 
     def matches(self, generation):
         info = self.inspect()
-        mounts = self.mount_specs(generation)
+        mounts = self.mount_specs(generation) + self.serial_mounts()
         return bool(info and info["State"]["Running"] and info["Image"] == generation["image"]
                     and mounts_match(info, mounts))
 
@@ -251,7 +269,7 @@ class App:
         command("podman", "rm", "--force", "--ignore", self.name, timeout=90)
         a = self.app
         args = ["--network", a["network"], "--env-file", str(CONFIG.parent / (a["name"] + ".env")),
-                *mount_args(mounts)]
+                *mount_args(mounts + self.serial_mounts())]
         if a["privileged"]:
             args.append("--privileged")
         ports = a["ports"]
@@ -956,13 +974,7 @@ class OpenCloudApp(App):
         configured = self.app["settings"]["server_url"]
         if configured is not None:
             return configured.rstrip("/")
-        address = self.config["network"]["address"]
-        if address:
-            host = address.split("/")[0]
-        else:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                sock.connect((self.config["network"]["host_dns"][0], 53))
-                host = sock.getsockname()[0]
+        host = appliance_ipv4(self.config["network"])
         port = self.app["settings"]["web_port"]
         return "https://" + host + ("" if port == 443 else ":" + str(port))
 

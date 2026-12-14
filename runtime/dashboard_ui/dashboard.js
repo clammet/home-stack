@@ -129,13 +129,21 @@ function badge(text, tone) {
   return element("span", text, "badge " + tone);
 }
 
-function appEntry([name, app]) {
+function appEntry([name, app], url) {
   const row = element("article", undefined, "entry");
   const heading = element("div", undefined, "app-heading");
   const state = app.healthy ? ["Healthy", "good"]
     : app.active ? ["Unhealthy", "attention"] : ["No active deployment", "attention"];
   heading.append(element("h3", name), badge(...state));
   row.append(heading);
+  if (url) {
+    const link = element("a", "Open");
+    link.href = url;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.setAttribute("aria-label", "Open " + name + " in a new tab");
+    row.append(link);
+  }
   if (app.pending) row.append(element("p", "A deployment is pending.", "details"));
   if (app.setup) {
     row.append(element("p", "Home Assistant setup · " + app.setup.status, "details"));
@@ -159,11 +167,12 @@ function reportedEntry([name, status]) {
 }
 
 function renderStatus(status) {
-  const {report, units} = status;
+  const {report, units, app_links: links} = status;
   byId("hostname").textContent = status.hostname;
   byId("last-checked").textContent = "Checked at " + new Date().toLocaleTimeString();
   message("overview-message", status.message);
-  list("applications", Object.entries(report?.apps || {}).map(appEntry), "App status unavailable.");
+  const apps = Object.entries(report?.apps || {});
+  list("applications", apps.map(entry => appEntry(entry, links?.[entry[0]])), "App status unavailable.");
   list("faults", Object.entries(report?.faults || {}).map(reportedEntry),
     report ? "No recorded faults." : "Fault status unavailable.");
   list("storage", Object.entries(report?.storage || {}).map(reportedEntry),

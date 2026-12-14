@@ -14,8 +14,10 @@ from urllib.parse import urlsplit
 
 if __package__:
     from .controller import CONFIG, ROOT, atomic_json
+    from .web import web_endpoints
 else:
     from controller import CONFIG, ROOT, atomic_json
+    from web import web_endpoints
 
 STATE = ROOT.with_name("home-stack-proxy")
 SERVICE = "home-stack-proxy.service"
@@ -24,30 +26,7 @@ ROUTES = "routes.json"
 
 
 def web_targets(apps):
-    """Only expose known web endpoints, never a port or URL supplied by a browser."""
-    targets = {}
-    for app in apps:
-        if not app["enabled"]:
-            continue
-        kind, settings = app["kind"], app["settings"]
-        scheme = "http"
-        if kind == "homeassistant":
-            port = 8123
-        elif kind == "container" and app["health"]["kind"] == "http":
-            health = urlsplit(app["health"]["url"])
-            scheme = health.scheme
-            port = health.port or (443 if scheme == "https" else 80)
-            if app["network"] == "bridge" and not any(
-                    int(p.split(":")[0]) == port and p.endswith("/tcp") for p in app["ports"]):
-                continue
-        elif kind in ("immich", "pihole", "opencloud", "openwisp", "jellyfin", "transmission"):
-            port = settings["web_port"]
-            if kind == "openwisp" or (kind == "opencloud" and settings["proxy_tls"]):
-                scheme = "https"
-        else:
-            continue
-        targets[app["name"]] = f"{scheme}://127.0.0.1:{port}"
-    return targets
+    return {name: f"{scheme}://127.0.0.1:{port}" for name, (scheme, port) in web_endpoints(apps).items()}
 
 
 def validate_routes(routes, targets):

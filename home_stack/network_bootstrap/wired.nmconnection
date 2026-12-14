@@ -1,0 +1,11 @@
+[connection]
+id=home-stack-bootstrap
+type=ethernet
+autoconnect=true
+autoconnect-priority=-10
+
+[ipv4]
+method=auto
+
+[ipv6]
+method=auto

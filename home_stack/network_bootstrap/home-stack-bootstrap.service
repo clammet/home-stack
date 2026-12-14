@@ -1,0 +1,16 @@
+[Unit]
+Description=Fetch the Home Stack commissioning SSH key
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/root /var
+ConditionPathExists=!/var/lib/home-stack-bootstrap/enrolled
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /etc/home-stack-bootstrap/fetch-key
+Restart=on-failure
+RestartSec=10s
+
+[Install]
+WantedBy=multi-user.target
