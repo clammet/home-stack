@@ -6,12 +6,12 @@ Raspberry Pi documents [HTTP boot](https://www.raspberrypi.com/documentation/com
 
 ## Minimal network install with separate configuration
 
-Run the installer server from the checkout. Use a verified MicroOS Raspberry Pi
-image that has already booted from NVMe on your Pi. Provide its trusted SHA-256
-in the adjacent `.sha256` file or as `--base-sha256`.
+Run the installer server from the checkout. Substitute the path to your pristine
+MicroOS Raspberry Pi image after testing a copy on your Pi's NVMe. Provide its
+trusted SHA-256 in the adjacent `.sha256` file or as `--base-sha256`.
 
 ```sh
-python3 serve-image.py --network-install dist/microos-pi5-nvme-test-20261207.img.xz
+python3 serve-image.py --network-install dist/microos-pi5-nvme.img.xz
 ```
 
 macOS uses Lima to repackage the image. Linux needs `python3`, `sfdisk`,
@@ -67,7 +67,7 @@ Run this from the checkout on the Mac with Python 3.9+:
 python3 serve-image.py dist/home-stack-pi5.img
 ```
 
-Serve the image built with your commissioning configuration. [Build instructions](../README.md#build)
+Serve the image built with your commissioning configuration. [Personalized build command](configuration-directory.md)
 
 The script determines the Mac's LAN IPv4 address, hashes the image, and prints a catalogue URL and a desktop Imager command. With VPNs or multiple network interfaces, choose the interface address and port explicitly:
 
