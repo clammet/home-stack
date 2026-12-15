@@ -303,19 +303,28 @@ class ImmichDeploymentTests(unittest.TestCase):
 
     def test_health_checks_do_not_require_an_account_and_detect_dependency_failure(self):
         app = controller.ImmichApp(self.config, self.app.app, self.root)
-        def command(*args, **kwargs):
-            return 'PONG' if 'valkey-cli' in args else 0
-        with patch.object(app, 'inspect', return_value={'State': {'Running': True}}), patch.object(
-            controller, 'command', side_effect=command), patch.object(controller.urllib.request, 'build_opener') as opener:
+        info = {'State': {'Running': True},
+                'NetworkSettings': {'Networks': {app.name + '-network': {'IPAddress': '192.0.2.1'}}}}
+        with (patch.object(app, 'inspect', return_value=info),
+              patch.object(controller, 'command', return_value=0),
+              patch.object(controller.socket, 'create_connection') as socket_connect,
+              patch.object(controller.urllib.request, 'build_opener') as opener):
+            connection = socket_connect.return_value.__enter__.return_value
+            cache = connection.makefile.return_value.__enter__.return_value
+            cache.readline.return_value = b'+PONG\r\n'
             response = io.StringIO('{"res":"pong"}')
             response.status = 200
             opener.return_value.open.return_value.__enter__.return_value = response
             self.assertTrue(app.healthy())
+            socket_connect.assert_called_once_with(('192.0.2.1', 6379), timeout=5)
+            connection.sendall.assert_called_once_with(b'*1\r\n$4\r\nPING\r\n')
             self.assertTrue(opener.return_value.open.call_args.args[0].endswith('/api/server/ping'))
             with patch.object(controller, 'command', return_value=1):
                 self.assertFalse(app.healthy())
             with patch.object(app, 'inspect', return_value={'State': {'Running': False}}):
                 self.assertFalse(app.healthy())
+            cache.readline.return_value = b'-LOADING Redis is loading data\r\n'
+            self.assertFalse(app.healthy())
 
     def test_missing_database_is_rejected_before_stopping_or_starting_containers(self):
         app = controller.ImmichApp(self.config, self.app.app, self.root)

@@ -93,6 +93,34 @@ class ConfigurationTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.parse(raw)
 
+    def test_pihole_forwards_the_dhcp_domain_once_and_each_reverse_subnet(self):
+        settings = self.raw['apps'][0]['settings']
+        parsed = self.parse(self.raw)
+        self.assertNotIn('FTLCONF_dns_revServers', environment(parsed, parsed['apps'][0]))
+        settings['conditional_forwarding'] = {
+            'server': '192.0.2.1', 'domain': 'home.example.net',
+            'networks': ['192.0.2.0/24', '198.51.100.0/24'],
+        }
+        parsed = self.parse(self.raw)
+        env = environment(parsed, parsed['apps'][0])
+        self.assertEqual(env['FTLCONF_dns_revServers'],
+                         'true,192.0.2.0/24,192.0.2.1,home.example.net;true,198.51.100.0/24,192.0.2.1')
+        settings['conditional_forwarding']['unsigned_local_zone'] = True
+        settings['dnssec'] = True
+        parsed = self.parse(self.raw)
+        parsed['gateway_dns_names'] = ['dashboard.home.example.net']
+        env = environment(parsed, parsed['apps'][0])
+        self.assertEqual(env['FTLCONF_dns_dnssec'], 'true')
+        self.assertEqual(env['FTLCONF_misc_dnsmasq_lines'],
+                         'hostsdir=/run/home-stack-dns;trust-anchor=home.example.net')
+        for change in ({'server': '127.0.0.1'}, {'domain': 'example.net,another.example.net'},
+                       {'networks': []}, {'networks': ['0.0.0.0/0']}, {'networks': ['192.0.2.3/24']},
+                       {'unsigned_local_zone': 'true'}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                config = copy.deepcopy(self.raw)
+                config['apps'][0]['settings']['conditional_forwarding'].update(change)
+                self.parse(config)
+
     def test_generic_app_and_overrides(self):
         raw = self.raw
         raw['apps'].append({'name': 'example', 'kind': 'container', 'image': 'ghcr.io/example/service:stable',

@@ -46,7 +46,7 @@ function showSignIn(registered) {
   byId("account").hidden = true;
   byId("sign-in").hidden = false;
   for (const id of ["applications", "faults", "storage", "maintenance", "diagnostics", "certificate", "routes",
-    "target", "setup-code"]) byId(id).replaceChildren();
+    "service-routes", "target", "setup-code"]) byId(id).replaceChildren();
   byId("enrollment").hidden = registered || !hasProxy;
   byId("code").value = "";
   message("maintenance-message");
@@ -67,7 +67,8 @@ function showDashboard() {
   byId("account").hidden = setupOnly;
   byId("proxy").hidden = !hasProxy;
   byId("setup").hidden = !setupOnly;
-  byId("public").hidden = setupOnly;
+  byId("public").hidden = true;
+  byId("service-access").hidden = true;
   for (const id of ["overview", "maintenance-panel", "diagnostics-panel"]) byId(id).hidden = setupOnly;
   if (setupOnly) byId("hostname").textContent = "Local certificate setup";
   message("message");
@@ -255,6 +256,61 @@ function showRoutes() {
   }), select.options.length ? "No routes configured." : "No eligible web applications.");
 }
 
+function showServiceAccess() {
+  list("service-routes", Object.entries(gateway.services).map(([name, service]) => {
+    const row = element("div", undefined, "entry service-row");
+    const text = element("div");
+    text.append(element("strong", name));
+    for (const host of gateway.hosts[name] || []) {
+      const line = element("p");
+      const link = element("a", host);
+      link.href = "https://" + host + "/";
+      line.append(link);
+      text.append(line);
+    }
+
+    const controls = element("div", undefined, "button-row");
+    for (const [setting, title] of [["wan", "WAN access"], ["direct", "Direct LAN access"]]) {
+      const label = element("label", undefined, "checkbox");
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.checked = service[setting];
+      input.disabled = setting === "wan" && !service.wan && (!gateway.wan_ready || !service.host);
+      input.setAttribute("aria-label", title + " for " + name);
+      input.onchange = () => {
+        if (setting === "wan" && input.checked && !window.confirm(
+          "Allow internet access to " + service.host + "? This app handles its own sign-in."
+        )) {
+          input.checked = false;
+          return;
+        }
+        saveServiceAccess(name, setting, input.checked);
+      };
+      const port = new URL(service.target).port;
+      label.append(input, " " + title + (setting === "direct" && port ? " · " + port : ""));
+      controls.append(label);
+    }
+    row.append(text, controls);
+    return row;
+  }), "No eligible web applications.");
+}
+
+async function saveServiceAccess(app, setting, enabled) {
+  byId("service-access").inert = true;
+  message("service-message", "Applying access settings…");
+  try {
+    const updated = await api("/api/proxy/routes", {app, setting, enabled, revision: gateway.revision});
+    if (byId("dashboard").hidden) return;
+    Object.assign(gateway, updated);
+    message("service-message", "Access settings saved.");
+  } catch (error) {
+    message("service-message", error.message);
+  } finally {
+    if (!byId("dashboard").hidden) showServiceAccess();
+    byId("service-access").inert = false;
+  }
+}
+
 async function saveRoutes(routes) {
   byId("public").inert = true;
   message("route-message", "Applying routes…");
@@ -296,13 +352,24 @@ async function refreshProxy() {
     byId("proxy-status").replaceChildren(!active ? badge("nginx unreachable", "attention")
       : data.current === false ? badge("Configuration out of sync", "attention") : badge("nginx running", "good"));
     byId("certificate").replaceChildren(
-      element("h3", expires ? "Certificate expires " + new Date(expires).toLocaleString() : "No certificate installed"),
-      element("p", "Point both " + new URL(origin).hostname + " and " + host +
-        " at your public IP. Forward TCP 80 to port " + http + " for validation and renewal."),
-      element("p", "Forward TCP 443 only when publishing apps. Keep the dashboard and all other ports private."));
+      element("h3", expires ? "Certificate expires " + new Date(expires).toLocaleString() : "No trusted certificate installed"));
+    if (data.hostnames) {
+      byId("certificate").append(
+        element("p", "Point the public DNS records for " + data.hostnames.join(", ") + " at your router."),
+        element("p", "Forward WAN TCP 80 to " + http + " for certificate validation and renewal."));
+      if (data.wan_port) {
+        byId("certificate").append(element("p", "To publish selected services, forward WAN TCP 443 to " +
+          data.wan_port + ". The dashboard stays on the LAN listener."));
+      }
+    } else {
+      byId("certificate").append(
+        element("p", "Point both " + new URL(origin).hostname + " and " + host +
+          " at your public IP. Forward TCP 80 to port " + http + " for validation and renewal."),
+        element("p", "Forward TCP 443 only when publishing apps. Keep the dashboard and all other ports private."));
+    }
     if (data.current === false && expires) {
-      byId("certificate").append(element("p", "Live routes could not be confirmed. Remove the 443 forward if needed, " +
-        "then check renewal to reapply the saved configuration.", "attention"));
+      byId("certificate").append(element("p", "Live routes could not be confirmed. Check renewal to reapply the saved configuration.",
+        "attention"));
     }
     if (last) {
       const summary = "Last " + last.action + " · " + new Date(last.time * 1000).toLocaleString();
@@ -320,7 +387,10 @@ async function refreshProxy() {
       byId("enrollment-help").hidden = !code;
       byId("setup-code").textContent = code || "Owner passkey registered.";
     } else {
-      showRoutes();
+      byId("public").hidden = Boolean(data.hostnames);
+      byId("service-access").hidden = !data.hostnames;
+      if (data.hostnames) showServiceAccess();
+      else showRoutes();
     }
   } catch (error) {
     certificateBusy(false);

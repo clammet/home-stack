@@ -13,9 +13,11 @@ import time
 from urllib.parse import urlsplit
 
 if __package__:
+    from . import gateway
     from .controller import CONFIG, ROOT, atomic_json
     from .web import web_endpoints
 else:
+    import gateway
     from controller import CONFIG, ROOT, atomic_json
     from web import web_endpoints
 
@@ -144,6 +146,10 @@ def nginx_config(settings, routes, targets, tls, generation="boot"):
 {public_locations(routes, targets)}
   }}
 """
+    return nginx_config_with_servers(servers)
+
+
+def nginx_config_with_servers(servers):
     return """user home-stack-proxy;
 pid nginx.pid;
 error_log stderr crit;
@@ -183,14 +189,17 @@ def generation(routes):
     return hashlib.sha256(enabled.encode() + cert.read_bytes()).hexdigest()
 
 
-def run(*args, timeout=12):
-    return subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+def run(*args, timeout=12, input=None):
+    return subprocess.run(args, stdin=subprocess.DEVNULL if input is None else None,
+                          input=input, capture_output=True, text=True,
                           errors="replace", timeout=timeout, check=True)
 
 
 def configure_ports(settings):
     # Leave the distribution's existing HTTP and caching proxy port labels intact.
-    ports = {settings["proxy"]["http_port"], urlsplit(settings["origin"]).port, 443}
+    proxy = settings["proxy"]
+    ports = (set(gateway.listener_ports(proxy)) if "hosts" in proxy
+             else {proxy["http_port"], urlsplit(settings["origin"]).port, 443})
     for line in run("semanage", "port", "-l", "-n", timeout=30).stdout.splitlines():
         parts = line.split(None, 2)
         if len(parts) != 3 or parts[0] not in ("http_port_t", "http_cache_port_t") or parts[1] != "tcp":
@@ -205,10 +214,52 @@ def configure_ports(settings):
 def prepare(settings, targets):
     # systemd re-renders from the committed state on every start, including crash recovery.
     (STATE / "webroot").mkdir(mode=0o755, exist_ok=True)
-    routes = read_json(ROUTES, [])
-    version = generation(routes)
-    config = nginx_config(settings, routes, targets, version != "boot", version)
+    if "hosts" in settings["proxy"]:
+        services = gateway_access(settings, targets)
+        configure_firewall(settings, services)
+        config, _ = gateway_candidate(settings, targets, services)
+    else:
+        routes = read_json(ROUTES, [])
+        version = generation(routes)
+        config = nginx_config(settings, routes, targets, version != "boot", version)
     (STATE / "nginx.conf").write_text(config)
+
+
+def gateway_access(settings, targets):
+    return gateway.access(settings, targets, read_json(gateway.ACCESS, {}))
+
+
+def configure_firewall(settings, services):
+    run("nft", "-f", "-", input=gateway.firewall_config(settings, services))
+
+
+def gateway_generation(services, certificate):
+    material = certificate.read_bytes() if certificate == STATE / CERTIFICATE else b"bootstrap"
+    return hashlib.sha256(revision(services).encode() + material).hexdigest()
+
+
+def bootstrap_certificate(settings):
+    certificate = STATE / gateway.BOOTSTRAP_CERTIFICATE
+    if certificate.is_file():
+        return certificate
+    names = gateway.hostnames(settings)
+    with tempfile.TemporaryDirectory(dir=STATE) as scratch:
+        directory = Path(scratch) / certificate.parent.name
+        directory.mkdir(mode=0o700)
+        run("openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "3650",
+            "-subj", "/CN=Home Stack LAN", "-addext", "basicConstraints=critical,CA:FALSE",
+            "-addext", "extendedKeyUsage=serverAuth", "-addext", "subjectAltName=" + ",".join("DNS:" + n for n in names),
+            "-keyout", str(directory / "privkey.pem"), "-out", str(directory / certificate.name))
+        directory.rename(certificate.parent)
+    return certificate
+
+
+def gateway_candidate(settings, targets, services):
+    trusted = gateway.trusted_certificate(STATE / CERTIFICATE, settings)
+    certificate = STATE / CERTIFICATE if trusted else bootstrap_certificate(settings)
+    version = gateway_generation(services, certificate)
+    servers = gateway.nginx_servers(settings, targets, services, certificate.relative_to(STATE), bool(trusted), version)
+    return nginx_config_with_servers(servers), version
 
 
 def live_generation(port):
@@ -235,21 +286,28 @@ def await_generation(port, generation):
 
 
 def activate(settings, targets, routes, previous):
-    version = generation(routes)
-    candidate = nginx_config(settings, routes, targets, True, version)
+    subdomains = "hosts" in settings["proxy"]
+    path = STATE / (gateway.ACCESS if subdomains else ROUTES)
+    if subdomains:
+        candidate, version = gateway_candidate(settings, targets, routes)
+    else:
+        version = generation(routes)
+        candidate = nginx_config(settings, routes, targets, True, version)
     with tempfile.NamedTemporaryFile(mode="w", dir=STATE, delete=False) as stream:
         staged = Path(stream.name)
         try:
             stream.write(candidate)
             stream.flush()
             run("nginx", "-t", "-e", "stderr", "-p", str(STATE) + "/", "-c", str(staged))
-            atomic_json(STATE / ROUTES, routes)
+            atomic_json(path, routes)
             try:
+                if subdomains:
+                    configure_firewall(settings, routes)
                 os.replace(staged, STATE / "nginx.conf")
                 run("systemctl", "reload", SERVICE)
                 await_generation(settings["proxy"]["http_port"], version)
             except (OSError, subprocess.SubprocessError):
-                atomic_json(STATE / ROUTES, previous)
+                atomic_json(path, previous)
                 run("systemctl", "restart", SERVICE)
                 raise
         finally:
@@ -273,6 +331,27 @@ def apply(settings, targets, data):
     return 200, {"routes": routes, "revision": revision(routes)}
 
 
+def apply_access(settings, targets, data):
+    proxy = settings["proxy"]
+    name, setting, enabled = data.get("app"), data.get("setting"), data.get("enabled")
+    if (not isinstance(name, str) or name not in targets or setting not in ("direct", "wan")
+            or type(enabled) is not bool):
+        raise ValueError("Choose a web service and a valid access setting.")
+    if setting == "wan" and enabled:
+        if name not in proxy["hosts"] or not proxy["wan_port"]:
+            return 409, {"error": "Configure the service subdomain and WAN listener first."}
+    with (STATE / "routes.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        previous = gateway_access(settings, targets)
+        if data.get("revision") != revision(previous):
+            return 409, {"error": "Access settings changed. Refresh before editing."}
+        if setting == "wan" and enabled and not gateway.trusted_certificate(STATE / CERTIFICATE, settings):
+            return 409, {"error": "WAN access requires a valid Let's Encrypt certificate for all configured names."}
+        services = {**previous, name: {**previous[name], setting: enabled}}
+        activate(settings, targets, services, previous)
+    return 200, {**status(settings, services), "services": services, "revision": revision(services)}
+
+
 def certificate(settings, action):
     cert = STATE / CERTIFICATE
     with (STATE / "certificate.lock").open("a") as lock:
@@ -282,16 +361,26 @@ def certificate(settings, action):
         proxy = settings["proxy"]
         args = ["certbot", "certonly", "--non-interactive", "--agree-tos", "--keep-until-expiring",
                 "--email", proxy["email"], "--webroot", "--webroot-path", str(STATE / "webroot"),
-                "--config-dir", str(STATE / "certbot"), "--cert-name", "home-stack",
-                "-d", urlsplit(settings["origin"]).hostname, "-d", proxy["public_host"]]
+                "--config-dir", str(STATE / "certbot"), "--cert-name", "home-stack"]
+        subdomains = "hosts" in proxy
+        names = gateway.hostnames(settings) if subdomains else [urlsplit(settings["origin"]).hostname,
+                                                               proxy["public_host"]]
+        for name in names:
+            args.extend(("-d", name))
         if action == "test":
             args.append("--dry-run")
         result = {"action": action, "time": int(time.time())}
         try:
+            if subdomains and action != "test" and cert.exists() and not gateway.trusted_certificate(cert, settings):
+                refresh_gateway(settings)
             with tempfile.TemporaryDirectory() as scratch:
                 run(*args, "--work-dir", str(Path(scratch) / "work"), "--logs-dir", str(Path(scratch) / "logs"),
                     timeout=300)
-            if action != "test":
+            if subdomains and action != "test":
+                if not gateway.trusted_certificate(cert, settings):
+                    raise ValueError("Certificate is missing, expired, or does not cover all configured hostnames.")
+                refresh_gateway(settings)
+            elif action != "test":
                 with (STATE / "routes.lock").open("a") as routes_lock:
                     fcntl.flock(routes_lock, fcntl.LOCK_EX)
                     routes = read_json(ROUTES, [])
@@ -309,41 +398,62 @@ def certificate(settings, action):
             atomic_json(STATE / "certificate.json", result)
 
 
+def refresh_gateway(settings):
+    with (STATE / "routes.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        targets = web_targets(json.loads(CONFIG.read_text())["apps"])
+        services = gateway_access(settings, targets)
+        if not status(settings, services)["current"]:
+            activate(settings, targets, services, services)
+
+
 def status(settings, routes):
     proxy = settings["proxy"]
     live = live_generation(proxy["http_port"])
-    result = {"origin": settings["origin"], "public_host": proxy["public_host"], "http_port": proxy["http_port"],
-              "last": read_json("certificate.json", None), "expires": None, "busy": False,
-              "active": live is not None, "current": live == generation(routes)}
+    cert = STATE / CERTIFICATE
+    result = {"origin": settings["origin"], "http_port": proxy["http_port"],
+              "last": read_json("certificate.json", None), "expires": None, "busy": False, "active": live is not None}
+    if "hosts" in proxy:
+        parsed = gateway.trusted_certificate(cert, settings)
+        expected = gateway_generation(routes, cert if parsed else STATE / gateway.BOOTSTRAP_CERTIFICATE)
+        result.update(hostnames=gateway.hostnames(settings), hosts=proxy["hosts"], wan_port=proxy["wan_port"],
+                      wan_ready=bool(parsed and proxy["wan_port"]), current=live == expected)
+        if parsed:
+            result["expires"] = parsed.not_valid_after_utc.isoformat()
+    else:
+        result.update(public_host=proxy["public_host"], current=live == generation(routes))
+        if cert.exists():
+            from cryptography import x509
+            parsed = x509.load_pem_x509_certificate(cert.read_bytes())
+            result["expires"] = parsed.not_valid_after_utc.isoformat()
     with (STATE / "certificate.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             result["busy"] = True
-    cert = STATE / CERTIFICATE
-    if cert.exists():
-        from cryptography import x509
-        parsed = x509.load_pem_x509_certificate(cert.read_bytes())
-        result["expires"] = parsed.not_valid_after_utc.isoformat()
     return result
 
 
 def operation(request, settings, apps):
     try:
+        subdomains = "hosts" in settings["proxy"]
+        targets = web_targets(apps)
         if request == "proxy:certificate":
-            return 200, status(settings, read_json(ROUTES, []))
+            return 200, status(settings, gateway_access(settings, targets) if subdomains else read_json(ROUTES, []))
         if request in ("proxy:test", "proxy:request"):
             action = request.split(":")[1]
             run("systemctl", "--no-block", "start", f"home-stack-certificate@{action}.service")
             return 202, {"queued": True}
-        targets = web_targets(apps)
         if request == "proxy:routes":
+            if subdomains:
+                services = gateway_access(settings, targets)
+                return 200, {**status(settings, services), "services": services, "revision": revision(services)}
             routes = read_json(ROUTES, [])
             return 200, {**status(settings, routes), "targets": targets, "routes": routes, "revision": revision(routes)}
         if request.startswith("proxy:apply:"):
             data = json.loads(request.split(":", 2)[2])
             if isinstance(data, dict):
-                return apply(settings, targets, data)
+                return apply_access(settings, targets, data) if subdomains else apply(settings, targets, data)
         return 400, {"error": "Unknown proxy request."}
     except ValueError as error:
         return 400, {"error": str(error)}
@@ -358,6 +468,9 @@ if __name__ == "__main__":
         configure_ports(settings)
     elif action == "prepare":
         prepare(settings, web_targets(json.loads(CONFIG.read_text())["apps"]))
+    elif action == "firewall":
+        targets = web_targets(json.loads(CONFIG.read_text())["apps"])
+        configure_firewall(settings, gateway_access(settings, targets))
     elif action in ("test", "request", "renew"):
         certificate(settings, action)
     else:

@@ -12,15 +12,17 @@ from .pxe_fleet import (FLEET_CONTROLLER_IMAGE, FLEET_CONTROL_PORT, FLEET_RAM_HT
                         THERMOSTAT_RELEASE_ASSET, THERMOSTAT_RELEASE_URL, fleet_ports, serial_suffix)
 from runtime.dashboard_config import (DEFAULT_PORT, LOOPBACK, TLS_CERTIFICATE, TLS_KEY,
                                       dashboard_origin, dashboard_tls_context, validate_dashboard_auth)
+from runtime.gateway import listener_ports
 from runtime.images import (IMMICH_DATABASE, IMMICH_REDIS, OPENWISP_RELEASE_REPOSITORY,
                             deployment_name, image_references, jellyfin_ports, transmission_ports)
 from runtime.storage import UUID_RE, POOL_UUID_KEYS
+from runtime.web import web_endpoints
 import re
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 DEFAULTS = {
-    "hostname": "home-stack", "timezone": "Etc/UTC", "image_size_mib": 32768,
+    "hostname": "home-stack", "domain": None, "timezone": "Etc/UTC", "image_size_mib": 32768,
     "ssh_authorized_keys": [],
     "network": {"interface": None, "address": None, "gateway": None,
                 "host_dns": ["1.1.1.1", "9.9.9.9"]},
@@ -45,7 +47,8 @@ PRESETS = {
     "pihole": {"image": "docker.io/pihole/pihole:latest", "data_path": "/etc/pihole",
                "settings": {"admin_password": "", "web_port": 80,
                             "upstream_dns": ["1.1.1.1", "9.9.9.9"], "adlists": None,
-                            "local_records": [], "dnssec": False, "domain_needed": False,
+                            "local_records": [], "conditional_forwarding": None,
+                            "dnssec": False, "domain_needed": False,
                             "cache_optimizer": 3600, "web_session_timeout": 1800}},
     "homeassistant": {"image": "ghcr.io/home-assistant/home-assistant:stable",
                       "network": "host", "privileged": True, "data_path": "/config"},
@@ -112,6 +115,24 @@ def ip_list(value, name):
             raise ValueError(f"{name} must use independent unicast DNS servers")
 
 
+def conditional_forwarding(value):
+    required = {"server", "domain", "networks"}
+    if not isinstance(value, dict) or required - value.keys() or value.keys() - (required | {"unsigned_local_zone"}):
+        raise ValueError("Pi-hole conditional_forwarding requires server, domain and networks")
+    prefix = "pihole.conditional_forwarding."
+    ip_list([value["server"]], prefix + "server")
+    domain = line(value["domain"], prefix + "domain")
+    if dashboard_origin("https://" + domain).netloc != domain or ":" in domain:
+        raise ValueError(prefix + "domain must be a DNS suffix")
+    strings(value["networks"], prefix + "networks")
+    networks = [ipaddress.IPv4Network(network) for network in value["networks"]]
+    if not networks or any(not network.prefixlen for network in networks) or len(set(networks)) != len(networks):
+        raise ValueError(prefix + "networks must list distinct IPv4 subnets")
+    if type(value.get("unsigned_local_zone", False)) is not bool:
+        raise ValueError(prefix + "unsigned_local_zone must be boolean")
+    return dict(value, networks=[str(network) for network in networks])
+
+
 def url(value, name, https=False):
     line(value, name)
     parsed = urlsplit(value)
@@ -151,14 +172,64 @@ def proxy_config(value, origin, tls):
     return proxy
 
 
-def dashboard_config(value, network):
+def subdomain_proxy(value, domain, apps):
+    proxy = merge({"subdomains": None, "email": None, "http_port": 8080, "setup_port": 8766,
+                   "wan_port": None, "lan_networks": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]},
+                  value, "dashboard.proxy.")
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", line(proxy["email"], "dashboard.proxy.email")):
+        raise ValueError("dashboard.proxy.email must be a contact email address")
+    for key in ("http_port", "setup_port", "wan_port"):
+        if key != "wan_port" or proxy[key] is not None:
+            integer(proxy[key], 1024, 65535, f"dashboard.proxy.{key}")
+    strings(proxy["lan_networks"], "dashboard.proxy.lan_networks")
+    networks = [ipaddress.IPv4Network(item) for item in proxy["lan_networks"]]
+    if not networks or any(not subnet.prefixlen or subnet.overlaps(ipaddress.IPv4Network("127.0.0.0/8"))
+                           for subnet in networks):
+        raise ValueError("dashboard.proxy.lan_networks must list LAN IPv4 CIDRs")
+    proxy["lan_networks"] = [str(subnet) for subnet in networks]
+    subdomains = proxy.pop("subdomains")
+    if not isinstance(subdomains, dict):
+        raise ValueError("dashboard.proxy.subdomains must map enabled web apps to DNS labels")
+    targets = web_endpoints(apps)
+    if len({port for _, port in targets.values()}) != len(targets):
+        raise ValueError("Gateway web services must use distinct direct TCP ports")
+    kinds = {app["name"]: app["kind"] for app in apps}
+    seen = {"dashboard." + domain}
+    hosts = {}
+    for name, label in subdomains.items():
+        if name not in targets:
+            raise ValueError("dashboard.proxy.subdomains must refer to enabled web apps")
+        if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", line(label, "subdomain label")):
+            raise ValueError("Each service subdomain must be a single lowercase DNS label")
+        host = f"{label}.{domain}"
+        aliases = [host, "api." + host] if kinds[name] == "openwisp" else [host]
+        if seen.intersection(aliases):
+            raise ValueError("Service subdomains and the dashboard hostname must be unique")
+        for alias in aliases:
+            dashboard_origin("https://" + alias)
+        hosts[name] = aliases
+        seen.update(aliases)
+    if len(seen) > 100:
+        raise ValueError("The gateway certificate supports at most 100 hostnames")
+    proxy["hosts"] = hosts
+    return proxy
+
+
+def dashboard_config(value, network, domain=None, apps=()):
     if value is None:
         return None
     if not isinstance(value, dict) or set(value) - {
         "origin", "port", "auth", "tls", "listen_address", "proxy", "user_verification",
     }:
         raise ValueError("dashboard must specify origin and may specify port, auth, tls, listen_address, proxy and user_verification")
-    origin = dashboard_origin(value.get("origin"))
+    proxy = value.get("proxy")
+    if proxy is not None and not isinstance(proxy, dict):
+        raise ValueError("dashboard.proxy must be an object")
+    gateway = domain is not None and proxy is not None and "public_host" not in proxy
+    expected_origin = "https://dashboard." + domain if gateway else None
+    if gateway and (value.get("origin", expected_origin) != expected_origin or value.get("tls") is not None):
+        raise ValueError("The subdomain gateway sets dashboard.origin to https://dashboard.<domain> and manages TLS")
+    origin = dashboard_origin(expected_origin or value.get("origin"))
     verification = value.get("user_verification", "required")
     if verification not in ("required", "preferred"):
         raise ValueError("dashboard.user_verification must be required or preferred")
@@ -191,17 +262,20 @@ def dashboard_config(value, network):
         raise ValueError("A dashboard LAN listener requires dashboard.tls")
     if value.get("auth") is not None:
         validate_dashboard_auth(value["auth"], origin.hostname)
-    settings = {"origin": value["origin"], "port": port, "auth": value.get("auth"),
+    settings = {"origin": expected_origin or value["origin"], "port": port, "auth": value.get("auth"),
                 "tls": tls, "listen_address": str(address), "user_verification": verification}
     if value.get("proxy") is not None:
         if str(address) != LOOPBACK:
             raise ValueError("dashboard.proxy requires the default loopback listener")
-        settings["proxy"] = proxy_config(value["proxy"], origin, tls)
+        settings["proxy"] = (subdomain_proxy(value["proxy"], domain, apps) if gateway
+                             else proxy_config(value["proxy"], origin, tls))
     return settings
 
 
 def proxy_listeners(dashboard):
     proxy = dashboard["proxy"]
+    if "hosts" in proxy:
+        return listener_ports(proxy)
     return (proxy["http_port"], 443, urlsplit(dashboard["origin"]).port)
 
 
@@ -450,6 +524,8 @@ def app_config(raw):
             raise ValueError("Pi-hole admin_password must contain at least 12 characters")
         integer(p["web_port"], 1, 65535, "web_port")
         ip_list(p["upstream_dns"], "upstream_dns")
+        if p["conditional_forwarding"] is not None:
+            p["conditional_forwarding"] = conditional_forwarding(p["conditional_forwarding"])
         for key in ("dnssec", "domain_needed"):
             if type(p[key]) is not bool:
                 raise ValueError(f"pihole.{key} must be boolean")
@@ -524,6 +600,13 @@ def load(path=None, overrides=()):
     config = merge(DEFAULTS, raw)
     if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", line(config["hostname"], "hostname")):
         raise ValueError("Invalid hostname")
+    domain = config["domain"]
+    if domain is not None:
+        line(domain, "domain")
+        if "." not in domain or domain == "home.arpa" or domain.endswith((".home.arpa", ".local", ".localhost", ".internal")):
+            raise ValueError("domain must be a publicly registered DNS suffix")
+        if dashboard_origin("https://dashboard." + domain).hostname != "dashboard." + domain:
+            raise ValueError("domain must only contain DNS labels")
     try:
         ZoneInfo(line(config["timezone"], "timezone"))
     except (ValueError, ZoneInfoNotFoundError) as error:
@@ -570,7 +653,19 @@ def load(path=None, overrides=()):
     if not isinstance(config["apps"], list) or not config["apps"]:
         raise ValueError("apps must be a nonempty array")
     config["apps"] = [app_config(app) for app in config["apps"]]
-    dashboard = config["dashboard"] = dashboard_config(config["dashboard"], n)
+    dashboard = config["dashboard"] = dashboard_config(config["dashboard"], n, domain, config["apps"])
+    hosts = (dashboard or {}).get("proxy", {}).get("hosts", {})
+    for app in config["apps"]:
+        if app["name"] not in hosts:
+            continue
+        host = hosts[app["name"]][0]
+        if app["kind"] == "opencloud":
+            canonical = "https://" + host
+            if (app["settings"]["server_url"] or canonical).rstrip("/") != canonical:
+                raise ValueError("OpenCloud server_url must match its gateway subdomain")
+            app["settings"]["server_url"] = canonical
+        elif app["kind"] == "openwisp":
+            app["settings"]["domain"] = host
     validate_pxe_fleet(config["pxe_fleet"], config)
     transmission_apps = {app["name"] for app in config["apps"] if app["enabled"] and app["kind"] == "transmission"}
     names, deployments, presets, ports = set(), set(), set(), set()

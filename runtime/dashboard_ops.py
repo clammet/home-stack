@@ -83,6 +83,10 @@ def app_links(config, report):
         status = report["apps"].get(name, {})
         if name not in endpoints or not status.get("healthy") or not status.get("active"):
             continue
+        if "gateway_hosts" in config:
+            if names := config["gateway_hosts"].get(name):
+                links[name] = f"https://{names[0]}{WEB_PATHS.get(kind, '/')}"
+            continue
         if kind == "opencloud":
             url = opencloud_url(name, status["active"]["data"])
             if url:

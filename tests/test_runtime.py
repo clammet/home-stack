@@ -166,6 +166,15 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn('opencloud:runtime', status['faults'])
         self.assertFalse((self.root / 'opencloud/state.json').exists())
 
+    def test_boot_check_allows_a_recovered_probe_and_rejects_a_persistent_failure(self):
+        self.app.deploy('old')
+        for probe_results, expected in (([False, True], 0), ([False] * 6, 1)):
+            with self.subTest(probe_results=probe_results):
+                with patch.object(runtime.App, 'healthy', side_effect=probe_results) as probe, \
+                        patch.object(runtime.time, 'sleep'):
+                    self.assertEqual(runtime.operate(self.config, 'check', self.root), expected)
+                self.assertEqual(probe.call_count, len(probe_results))
+
     def test_new_installation_cannot_claim_external_generations_from_lost_nvme(self):
         pool = (self.root / 'pool').resolve()
         pool.mkdir()

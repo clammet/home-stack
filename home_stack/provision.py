@@ -10,6 +10,7 @@ from .config import proxy_listeners
 from .pxe_fleet import (FLEET_ARCHIVE, QUADLET, THERMOSTAT_PACKAGE,
                         fleet_ports, fleet_spec, load_image_script, serial_suffix, thermostat_toml)
 from runtime.dashboard_config import TLS_CERTIFICATE, TLS_KEY
+from runtime.gateway import hostnames
 from runtime.images import deployment_name, image_references, jellyfin_ports, transmission_ports
 from runtime.storage import POOL_ROOT, POOL_UUID_KEYS, mount_unit
 
@@ -43,6 +44,15 @@ def environment(config, app):
             "FTLCONF_ntp_ipv4_active": "false", "FTLCONF_ntp_ipv6_active": "false",
             "FTLCONF_ntp_sync_active": "false",
         })
+        dnsmasq_lines = ["hostsdir=/run/home-stack-dns"] if "gateway_dns_names" in config else []
+        if forwarding := p.get("conditional_forwarding"):
+            servers = [f"true,{network},{forwarding['server']}" for network in forwarding["networks"]]
+            servers[0] += "," + forwarding["domain"]
+            env["FTLCONF_dns_revServers"] = ";".join(servers)
+            if p["dnssec"] and forwarding.get("unsigned_local_zone", False):
+                dnsmasq_lines.append("trust-anchor=" + forwarding["domain"])
+        if dnsmasq_lines:
+            env["FTLCONF_misc_dnsmasq_lines"] = ";".join(dnsmasq_lines)
     if app["kind"] == "immich":
         env.update(DB_HOSTNAME="database", DB_PORT="5432", DB_USERNAME="postgres",
                    DB_DATABASE_NAME="immich", REDIS_HOSTNAME="redis", REDIS_PORT="6379")
@@ -131,8 +141,22 @@ TimeoutStartSec=infinity
               timer("home-stack-usb-scrub", "monthly", 3600), 0o644)
 
 
-def proxy_seed(payload, units):
+def proxy_seed(payload, units, subdomains=False):
     write(payload, "proxy.py", RUNTIME.with_name("proxy.py").read_text())
+    write(payload, "gateway.py", RUNTIME.with_name("gateway.py").read_text())
+    firewall = ("Requires=home-stack-gateway-firewall.service\nAfter=home-stack-gateway-firewall.service\n"
+                if subdomains else "")
+    if subdomains:
+        write(units, "home-stack-gateway-firewall.service", """[Unit]
+Description=Restrict direct access to Home Stack web ports
+Before=home-stack.service home-stack-update.service podman-restart.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+StateDirectory=home-stack-proxy
+StateDirectoryMode=0755
+ExecStart=python3 %E/home-stack/proxy.py firewall %E/home-stack-dashboard/settings.json
+""", 0o644)
     write(units, "home-stack-proxy-policy.service", """[Unit]
 Description=Prepare SELinux for the Home Stack web gateway
 ConditionSecurity=selinux
@@ -145,18 +169,17 @@ ExecStart=python3 %E/home-stack/proxy.py policy %E/home-stack-dashboard/settings
 ExecStart=chcon -R -t httpd_var_lib_t %S/home-stack-proxy
 ExecStart=setsebool httpd_can_network_connect on
 """, 0o644)
-    write(units, "home-stack-proxy.service", """[Unit]
+    write(units, "home-stack-proxy.service", f"""[Unit]
 Description=Home Stack web gateway
 Requires=home-stack-proxy-policy.service
 After=network.target home-stack-proxy-policy.service
-StartLimitIntervalSec=0
+{firewall}StartLimitIntervalSec=0
 [Service]
-Type=forking
+Type=exec
 StateDirectory=home-stack-proxy
 StateDirectoryMode=0755
-PIDFile=%S/home-stack-proxy/nginx.pid
 ExecStartPre=python3 %E/home-stack/proxy.py prepare %E/home-stack-dashboard/settings.json
-ExecStart=nginx -e stderr -p %S/home-stack-proxy/ -c nginx.conf
+ExecStart=nginx -e stderr -p %S/home-stack-proxy/ -c nginx.conf -g 'daemon off;'
 ExecReload=kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5
@@ -184,7 +207,7 @@ ProtectHome=yes
           timer("home-stack-certificate@renew", "*-*-* 00,12:00:00", 3600), 0o644)
     etc = Path(os.sep) / "etc"
     return f"""systemctl mask nginx.service
-install -m 600 payload/proxy.py {etc / 'home-stack'}/
+install -m 600 payload/proxy.py payload/gateway.py {etc / 'home-stack'}/
 """
 
 
@@ -283,6 +306,9 @@ def render(config, destination, *, nvme_uuid=None, bundled=True):
     if bool(storage.get("nvme_bulk_mib")) != bool(nvme_uuid):
         raise ValueError("Rendering NVMe bulk storage requires its filesystem UUID")
     pxe_fleet = config.get("pxe_fleet")
+    dashboard = config.get("dashboard")
+    proxy = (dashboard or {}).get("proxy", {})
+    subdomains = "hosts" in proxy
     n = config["network"]
     network = f"""[connection]
 id=home-stack-wired
@@ -298,12 +324,17 @@ dns-priority=-100
 """
     if n["address"]:
         network += f"address1={n['address']},{n['gateway']}\n"
+    if config.get("domain"):
+        network += f"dns-search={config['domain']};\n"
     network += "[ipv6]\nmethod=disabled\n"
     runtime_config = {key: value for key, value in config.items() if key not in ("pxe_fleet", "dashboard")}
     runtime_config["storage"] = storage
+    if subdomains:
+        runtime_config["gateway_hosts"] = proxy["hosts"]
+        runtime_config["gateway_dns_names"] = hostnames(dashboard)
     write(payload, "config.json", json.dumps(runtime_config, indent=2) + "\n")
     for app in apps:
-        write(payload, app["name"] + ".env", "".join(f"{k}={v}\n" for k, v in environment(config, app).items()))
+        write(payload, app["name"] + ".env", "".join(f"{k}={v}\n" for k, v in environment(runtime_config, app).items()))
         if app["kind"] == "immich":
             worker_env = {key: value for key, value in app["environment"].items()
                           if key.startswith("MACHINE_LEARNING_") or key in ("IMMICH_LOG_LEVEL", "NO_COLOR")}
@@ -329,12 +360,17 @@ ForwardToWall=no
 """, 0o644)
     units = payload / "units"
     storage_units(storage, units)
+    firewall = ("Requires=home-stack-gateway-firewall.service\nAfter=home-stack-gateway-firewall.service\n"
+                if subdomains else "")
+    if subdomains:
+        write(payload, "podman-gateway.conf", "[Unit]\n" + firewall, 0o644)
     for service, action in (("home-stack", "reconcile"), ("home-stack-update", "update"), ("home-stack-os-update", "os-update")):
+        boot_check = "After=health-checker.service\n" if action != "reconcile" else ""
         write(units, service + ".service", f"""[Unit]
 Description=Home Stack {action}
 Wants=network-online.target
 After=network-online.target
-[Service]
+{firewall}{boot_check}[Service]
 Type=oneshot
 Environment=REBOOT_METHOD=systemd
 ExecStart=/usr/bin/python3 /etc/home-stack/controller.py {action}
@@ -359,13 +395,12 @@ WantedBy=timers.target
         if config["updates"][key]:
             write(units, service + ".timer", timer(service, config["updates"][key], config["updates"]["random_delay_seconds"]), 0o644)
             enabled.append(service + ".timer")
-    dashboard = config.get("dashboard")
     dashboard_install = ""
     if dashboard:
         dashboard_install = dashboard_seed(dashboard, pxe_fleet, payload, units)
         enabled.append("home-stack-dashboard.service")
         if dashboard.get("proxy"):
-            dashboard_install += proxy_seed(payload, units)
+            dashboard_install += proxy_seed(payload, units, subdomains)
             enabled.extend(["home-stack-proxy.service", "home-stack-certificate@renew.timer"])
     encoded = base64.b64encode(network.encode()).decode()
     packages = "podman python3 health-checker curl bluez"
@@ -380,6 +415,8 @@ WantedBy=timers.target
         packages += f" 'python3dist(cryptography) >= {crypto_version}' iproute2 procps"
         if dashboard.get("proxy"):
             packages += " nginx certbot policycoreutils policycoreutils-python-utils"
+        if subdomains:
+            packages += " nftables openssl"
         if not (nvme_uuid or storage.get("usb_uuid")):
             packages += " util-linux"
     jellyfin_install = ("install -d -m 755 /etc/home-stack/jellyfin\n"
@@ -410,6 +447,9 @@ ln -snf {shlex.quote('/usr/share/zoneinfo/' + config['timezone'])} /etc/localtim
         # for container names on the OpenWISP and Immich bridges.
         write(payload, "podman-dns.conf", "[network]\ndns_bind_port = 1053\n", 0o644)
         script += "install -Dm644 payload/podman-dns.conf /etc/containers/containers.conf.d/90-home-stack-dns.conf\n"
+    if subdomains:
+        script += ("install -Dm644 payload/podman-gateway.conf "
+                   "/etc/systemd/system/podman-restart.service.d/90-home-stack-gateway.conf\n")
 
     if bundled:
         script += """

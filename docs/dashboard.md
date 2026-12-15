@@ -4,11 +4,63 @@ MicroOS runs the dashboard directly as the `home-stack-dashboard.service` system
 
 The dashboard shows live app health and deployment generations, recorded faults, bulk storage, and Home Assistant setup progress. It can also show PXE Fleet's service status when Fleet is enabled. Diagnostics cover the host and disks, container state, network interfaces and routes, timers, and the current boot's maintenance journal. Journal entries follow the appliance's existing logging settings.
 
-**Open** links on healthy web applications use the Pi's LAN address and each app's published port, or the app's configured hostname when it requires one. The links work from clients that can reach those addresses. **Web access** lists the HTTPS routes you enable when the optional proxy is configured.
+**Open** links on healthy web applications use their gateway hostname when the subdomain gateway is configured. Other installations link directly to each app's LAN endpoint. **Web access** manages the gateway.
 
 The maintenance controls queue the existing recovery, container update, and MicroOS update services. The USB scrub control appears when a USB mirror is configured. An accepted request is queued in systemd. Use **Refresh status** to see the service state and **Maintenance journal** to inspect the result.
 
-## Use Let's Encrypt and publish selected apps
+## Use a LAN subdomain gateway
+
+Set a top-level `domain` in your private `config.json` and map enabled web app names to subdomain labels. Home Stack reserves `dashboard.<domain>` for the dashboard. OpenWISP also uses `api.<its-hostname>`. Both OpenWISP names follow the same access settings.
+
+```json
+{
+  "domain": "home.example.net",
+  "dashboard": {
+    "proxy": {
+      "email": "owner@example.net",
+      "http_port": 8080,
+      "setup_port": 8766,
+      "wan_port": 8444,
+      "subdomains": {
+        "homeassistant": "ha",
+        "jellyfin": "jelly",
+        "pihole": "dns",
+        "openwisp": "mgmt"
+      }
+    }
+  }
+}
+```
+
+The gateway takes LAN TCP 80 and 443. Set Pi-hole's `settings.web_port` to a free port such as 8081. The controller adds the gateway names as local Pi-hole records using the Pi's current IPv4 address, including DHCP addresses. Configure LAN clients to use Pi-hole for DNS. You can also provide equivalent records on another LAN resolver. The appliance adds `domain` to its own DNS search list.
+
+The LAN listeners accept private IPv4 ranges by default. Set `dashboard.proxy.lan_networks` to the IPv4 CIDRs you want to allow, including any routed LAN or VPN ranges. Direct access to web service ports starts disabled. To open a service's port to the LAN, toggle **Direct LAN access** in **Web access**. The gateway keeps supporting services such as Pi-hole DNS and MQTT on their own protocol ports.
+
+In an existing Home Assistant installation with UI-managed HTTP settings, open **Settings → System → Network → HTTP server**. Turn on **Trust X-Forwarded-For** and add `127.0.0.1/32` to **Trusted proxies**. Home Assistant uses its saved HTTP settings once it has imported the YAML configuration. [Home Assistant reverse proxy configuration](https://www.home-assistant.io/integrations/http/#reverse-proxies)
+
+For a fresh installation on a release that imports HTTP settings from YAML, add the following to its `configuration.yaml`. Merge it into any existing `http` section.
+
+```yaml
+http:
+  use_x_forwarded_for: true
+  trusted_proxies:
+    - 127.0.0.1
+```
+
+OpenCloud uses its gateway hostname as the canonical URL for new app state. Existing OpenCloud data retains its original issuer. An existing OpenWISP installation likewise has provisioned hostnames. Plan those apps' hostname migrations before switching a live deployment.
+
+### Get a trusted certificate and optionally publish services
+
+1. Point public A records for every configured hostname at your internet-facing IPv4 address. Include the dashboard and the OpenWISP API hostname. Remove any stale AAAA records for this IPv4 appliance.
+2. Forward **WAN TCP 80 to the Pi's `http_port` (8080 above)** for HTTP-01 validation and renewal. LAN HTTP on port 80 redirects to HTTPS. After certificate issuance, the WAN HTTP listener also redirects configured hostnames to HTTPS and continues to serve ACME tokens.
+3. Add your SSH public key before deploying. Open a setup tunnel with `ssh -N -L localhost:8766:127.0.0.1:8766 root@<pi-address>`. Visit `http://localhost:8766`, use **Test validation**, and then **Request certificate** after agreeing to the Let's Encrypt Subscriber Agreement. The LAN HTTPS listener presents a self-signed certificate until a valid Let's Encrypt certificate is installed.
+4. Open `https://dashboard.<domain>` from the LAN and use the private setup code to enroll a passkey. An exported passkey for the same hostname can be imported instead.
+
+WAN access starts off for every service. To allow it, configure `wan_port` and, after a certificate covers all gateway hostnames, enable **WAN access** for the desired services. Forward **WAN TCP 443 to `wan_port` (8444 above)**. Keep LAN ports 80 and 443 and direct service ports off the router's WAN forwards. The dashboard appears only on the LAN listener. Published services use their own authentication and have separate browser origins. Omit `wan_port` to remove the WAN HTTPS listener option.
+
+## Existing two-hostname path proxy
+
+Installations with `dashboard.proxy.public_host` use the configuration below.
 
 Use this mode for a browser-trusted dashboard on your LAN with optional internet access to individual apps. nginx terminates HTTPS. Certbot obtains one certificate covering two names you control. Separate hostnames keep the dashboard session cookie and browser permissions away from the apps. The dashboard always requires a passkey after enrollment.
 

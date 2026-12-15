@@ -1,5 +1,6 @@
 """Home Stack appliance dashboard for a single passkey owner."""
 import argparse
+from hashlib import sha256
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import IPv4Address
@@ -327,7 +328,13 @@ class DashboardServer(ThreadingHTTPServer):
             self.auth = setup_auth
             self.origin = dashboard_origin(f"http://localhost:{port}")
         else:
-            self.auth = Passkeys(settings["origin"], state / "auth.json", settings["auth"], require_code=self.proxy,
+            auth_path = state / "auth.json"
+            if "hosts" in settings.get("proxy", {}) and auth_path.exists():
+                hostname = dashboard_origin(settings["origin"]).hostname
+                existing = json.loads(auth_path.read_text())
+                if isinstance(existing, dict) and existing.get("rp_id") != hostname:
+                    auth_path = state / ("auth-" + sha256(hostname.encode()).hexdigest() + ".json")
+            self.auth = Passkeys(settings["origin"], auth_path, settings["auth"], require_code=self.proxy,
                                  user_verification=settings.get("user_verification", "required"))
             self.origin = self.auth.origin
         self.assets = {route: ((assets / name).read_bytes(), mime) for route, (name, mime) in ASSETS.items()}

@@ -14,6 +14,8 @@ import socket
 import ssl
 import struct
 import subprocess
+import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -38,6 +40,7 @@ CANARY = "home-stack-health.test"
 CANARY_IP = "192.0.2.1"
 TRANSMISSION_MEDIA_PATH = "/media/transmission"
 SERIAL_BY_ID = Path(os.sep, "dev", "serial", "by-id")
+GATEWAY_DNS = ".gateway-dns"
 
 
 def image_ids(image):
@@ -226,6 +229,8 @@ class App:
         result = [(self.data(generation), self.app["data_path"], "Z")]
         if bulk := self.bulk_data(generation):
             result.append((bulk, "/bulk", "Z"))
+        if self.app["kind"] == "pihole" and "gateway_dns_names" in self.config:
+            result.append((self.root.parent / GATEWAY_DNS, "/run/home-stack-dns", "ro,Z"))
         return result
 
     def serial_mounts(self):
@@ -340,6 +345,9 @@ class App:
                 return True
             time.sleep(5)
         return False
+
+    def boot_health_problem(self):
+        return None if self.healthy() else "readiness probe failed"
 
     def image(self, reference):
         return json.loads(command("podman", "image", "inspect", reference, timeout=30))[0]["Id"]
@@ -785,7 +793,8 @@ class OpenWispApp(GroupApp):
             "openwisp.env": {
                 "DASHBOARD_DOMAIN": dashboard, "API_DOMAIN": api, "DJANGO_ALLOWED_HOSTS": f"{dashboard},{api}",
                 "HOME_STACK_OPENWISP_COOKIE_DOMAIN": "." + settings["domain"],
-                "NGINX_SSL_PORT": str(settings["web_port"]), "SSL_CERT_MODE": "SelfSigned",
+                "NGINX_SSL_PORT": str(443 if self.app["name"] in self.config.get("gateway_hosts", {})
+                                      else settings["web_port"]), "SSL_CERT_MODE": "SelfSigned",
                 "TZ": self.config["timezone"],
                 "UWSGI_PROCESSES": "1", "UWSGI_THREADS": "2", "UWSGI_LISTEN": "100",
                 "DJANGO_SECRET_KEY": secrets.token_urlsafe(48), "DB_USER": "openwisp", "DB_PASS": password,
@@ -946,24 +955,46 @@ class ImmichApp(GroupApp):
                     *args, generation["image"][component], *tail, timeout=180)
 
     def healthy(self):
+        return self.boot_health_problem() is None
+
+    def cache_ready(self, container):
+        networks = container.get("NetworkSettings", {}).get("Networks", {})
+        address = networks.get(self.name + "-network", {}).get("IPAddress")
+        if not address:
+            return False
         try:
+            with socket.create_connection((address, 6379), timeout=5) as connection:
+                connection.sendall(b"*1\r\n$4\r\nPING\r\n")
+                with connection.makefile("rb") as response:
+                    return response.readline(64) == b"+PONG\r\n"
+        except OSError:
+            return False
+
+    def boot_health_problem(self):
+        try:
+            containers = {}
             for component in self.components:
                 info = self.inspect(self.component_name(component))
                 if not info or not info["State"]["Running"]:
-                    return False
+                    return f"{component} container is unavailable"
+                containers[component] = info
             if command("podman", "exec", self.component_name("database"),
                        "pg_isready", "--username=postgres", "--dbname=immich", check=False, timeout=10):
-                return False
-            if command("podman", "exec", self.component_name("redis"), "valkey-cli", "ping", timeout=10) != "PONG":
-                return False
+                return "database readiness probe failed"
+            if not self.cache_ready(containers["redis"]):
+                return "cache readiness probe failed"
             if command("podman", "exec", self.component_name("machine-learning"),
                        "python3", "healthcheck.py", check=False, timeout=10):
-                return False
+                return "machine learning readiness probe failed"
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with opener.open(f"http://127.0.0.1:{self.app['settings']['web_port']}/api/server/ping", timeout=5) as response:
-                return response.status == 200 and json.load(response).get("res") == "pong"
-        except (OSError, ValueError, RuntimeError, AttributeError, subprocess.TimeoutExpired):
-            return False
+                if response.status != 200 or json.load(response).get("res") != "pong":
+                    return "API readiness probe failed"
+        except subprocess.TimeoutExpired:
+            return "container readiness command timed out"
+        except (OSError, ValueError, RuntimeError, AttributeError):
+            return "could not complete a readiness probe"
+        return None
 
 
 class OpenCloudApp(App):
@@ -1036,11 +1067,13 @@ class OpenCloudApp(App):
             raise RuntimeError("Generation data missing; refusing an empty replacement")
         self.stop()
         self.remove()
+        hosts = self.config.get("gateway_hosts", {}).get(self.app["name"])
+        host_mapping = ("--add-host", f"{hosts[0]}:host-gateway") if hosts else ()
         command("systemd-run", "--scope", "--quiet", "--collect", "--slice=machine.slice",
                 "--unit=" + self.name + "-" + uuid.uuid4().hex,
                 "podman", "run", "--detach", "--name", self.name, "--pull=never",
                 "--restart=" + self.restart_policy(), "--log-driver=none", "--health-cmd=none", "--image-volume=ignore",
-                "--network", "bridge", "--user", "1000:1000", *mount_args(mounts),
+                "--network", "bridge", *host_mapping, "--user", "1000:1000", *mount_args(mounts),
                 "--publish", f"{self.app['settings']['web_port']}:9200/tcp",
                 "--env-file", str(CONFIG.parent / (self.app["name"] + ".env")),
                 "--env-file", str(directory / "server.env"), generation["image"], "server", timeout=180)
@@ -1118,6 +1151,25 @@ class Status:
             atomic_json(self.path, self.state)
 
 
+def update_gateway_dns(config, root):
+    directory = root / GATEWAY_DNS
+    directory.mkdir(mode=0o755, parents=True, exist_ok=True)
+    directory.chmod(0o755)  # Pi-hole reads this mount after dropping root privileges.
+    address = appliance_ipv4(config["network"])
+    desired = "".join(f"{address} {name}\n" for name in config["gateway_dns_names"])
+    path = directory / "gateway.hosts"
+    if not path.exists() or path.read_text() != desired:
+        with tempfile.NamedTemporaryFile(mode="w", dir=directory, prefix=".hosts-", delete=False) as stream:
+            staged = Path(stream.name)
+            try:
+                stream.write(desired)
+                stream.flush()
+                staged.chmod(0o644)
+                staged.replace(path)
+            finally:
+                staged.unlink(missing_ok=True)
+
+
 def operate(config, action, root=ROOT):
     storage = Storage(config.get("storage", {}), command)
     presets = {"immich": ImmichApp, "opencloud": OpenCloudApp, "openwisp": OpenWispApp,
@@ -1133,6 +1185,14 @@ def operate(config, action, root=ROOT):
             app.stop()
         return 0
     manage = action in ("reconcile", "update")
+    dns_failed = False
+    if manage and "gateway_dns_names" in config and any(app.app["kind"] == "pihole" for app in apps):
+        try:
+            update_gateway_dns(config, root)
+            status.record("gateway:dns")
+        except OSError:
+            dns_failed = True
+            status.record("gateway:dns", "Unable to update Pi-hole's gateway host records")
     for pool in storage.identities:
         try:
             storage.prepare(pool, start=manage)
@@ -1149,7 +1209,22 @@ def operate(config, action, root=ROOT):
                 unavailable[app] = str(error)
     if action == "check":
         # A missing bulk device is a storage fault, independent of the OS snapshot.
-        return int(any(a not in unavailable and a.state["active"] and not a.healthy() for a in apps))
+        candidates = [app for app in apps if app not in unavailable and app.state["active"]]
+        unhealthy = {app: problem for app in candidates if (problem := app.boot_health_problem())}
+        # Let a transient service or container probe settle before rolling back the OS.
+        for delay in (5, 5, 10, 20, 30):
+            if not unhealthy:
+                return 0
+            print("Retrying boot health checks for: " +
+                  ", ".join(f"{app.app['name']} ({problem})" for app, problem in unhealthy.items()),
+                  file=sys.stderr, flush=True)
+            time.sleep(delay)
+            unhealthy = {app: problem for app in unhealthy if (problem := app.boot_health_problem())}
+        if unhealthy:
+            print("Boot health checks failed for: " +
+                  ", ".join(f"{app.app['name']} ({problem})" for app, problem in unhealthy.items()),
+                  file=sys.stderr)
+        return int(bool(unhealthy))
     if action == "status":
         report = {"faults": status.state["faults"],
                   "storage": {pool: storage.errors.get(pool, "mounted") for pool in storage.identities}, "apps": {}}
@@ -1176,7 +1251,7 @@ def operate(config, action, root=ROOT):
             return 1
         status.flush()
         return 0
-    failed = bool(storage.errors)
+    failed = bool(storage.errors) or dns_failed
     for app in apps:
         name = app.app["name"]
         try:
