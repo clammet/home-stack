@@ -428,20 +428,49 @@ class App:
         if self.app["kind"] != "homeassistant" or not self.app.get("setup"):
             return
         # The running HA image supplies aiohttp; no additional host packages.
-        result = subprocess.run(
-            ["podman", "exec", "--interactive", self.name, "python", "-c",
-             (CONFIG.parent / "ha_setup.py").read_text()],
-            input=json.dumps(self.app["setup"]), text=True, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, timeout=120)
         try:
+            result = subprocess.run(
+                ["podman", "exec", "--interactive", self.name, "python", "-c",
+                 (CONFIG.parent / "ha_setup.py").read_text()],
+                input=json.dumps(self.app["setup"]), text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, timeout=120)
             progress = json.loads(result.stdout)
             if result.returncode or progress.get("status") not in ("waiting", "complete", "error"):
                 raise ValueError
+            for field in ("pending", "errors"):
+                entries = progress.get(field)
+                if not isinstance(entries, list) or not all(isinstance(entry, str) for entry in entries):
+                    raise ValueError
+        except subprocess.TimeoutExpired:
+            error = "setup_timed_out"
+        except OSError:
+            error = "setup_could_not_start"
         except (ValueError, AttributeError):
-            raise RuntimeError("Home Assistant initialization failed; no private output was logged") from None
+            error = "setup_result_unavailable"
+        else:
+            error = None
+        if error:
+            progress = {"status": "error", "pending": [], "errors": [error]}
         atomic_json(self.root / "setup.json", progress)
         if progress["status"] == "error":
-            raise RuntimeError("Home Assistant initialization needs attention; see setup status codes")
+            errors = progress["errors"]
+            codes = ", ".join(errors[:3])
+            if len(errors) > 3:
+                codes += f" and {len(errors) - 3} more"
+            raise RuntimeError(f"Home Assistant setup failed ({codes})" if codes else "Home Assistant setup failed")
+
+    def setup_status(self):
+        manifest = self.app.get("setup")
+        path = self.root / "setup.json"
+        if self.app["kind"] != "homeassistant" or not manifest or not path.exists():
+            return None
+        progress = json.loads(path.read_text())
+        errors = set(progress.get("errors", []))
+        progress["collision_targets"] = {
+            code: item["entity_id"] for index, item in enumerate(manifest.get("entities", []))
+            if (code := f"entity_name_collision:{index}") in errors
+        }
+        return progress
 
 
     def rollback_pending(self):
@@ -1210,6 +1239,12 @@ class Status:
             self.state.setdefault("updates", {})[name] = {"result": result, "time": event["time"]}
         atomic_json(self.path, self.state)
 
+    def record_maintenance(self, action, failures):
+        self.state.setdefault("maintenance", {})[action] = {
+            "time": int(time.time()), "invocation": os.environ.get("INVOCATION_ID"), "failures": failures,
+        }
+        atomic_json(self.path, self.state)
+
     def flush(self):
         url = self.config["notifications"]["webhook_url"]
         if not url:
@@ -1265,6 +1300,12 @@ def operate(config, action, root=ROOT, *, app_name=None, stopped_dir=STOPPED_APP
     apps.sort(key=lambda app: isinstance(app, JellyfinApp) and bool(app.app["settings"].get("transmission")),
               reverse=action == "stop")
     status = Status(config, root)
+    failures = {}
+
+    def record_failure(component, error):
+        failures[component] = str(error) or type(error).__name__
+        status.record(component, failures[component])
+
     if action == "stop" and app_name is None:
         for app in apps:
             app.stop()
@@ -1282,14 +1323,12 @@ def operate(config, action, root=ROOT, *, app_name=None, stopped_dir=STOPPED_APP
         return 1
     active_apps = [app for app in apps if app not in stopped]
     manage = action in ("reconcile", "update", "start", "restart")
-    dns_failed = False
     if manage and "gateway_dns_names" in config and any(app.app["kind"] == "pihole" for app in active_apps):
         try:
             update_gateway_dns(config, root)
             status.record("gateway:dns")
         except OSError:
-            dns_failed = True
-            status.record("gateway:dns", "Unable to update Pi-hole's gateway host records")
+            record_failure("gateway:dns", "Unable to update Pi-hole's gateway host records")
     for pool in (() if action == "stop" else storage.identities):
         if app_name is not None and pool not in apps[0].storage_pools():
             continue
@@ -1298,7 +1337,10 @@ def operate(config, action, root=ROOT, *, app_name=None, stopped_dir=STOPPED_APP
         except StorageUnavailable as error:
             storage.errors[pool] = str(error)
         if manage:
-            status.record("storage:" + pool, storage.errors.get(pool))
+            if pool in storage.errors:
+                record_failure("storage:" + pool, storage.errors[pool])
+            else:
+                status.record("storage:" + pool)
     unavailable = {}
     if action in ("check", "status", "os-update"):
         for app in active_apps:
@@ -1326,35 +1368,32 @@ def operate(config, action, root=ROOT, *, app_name=None, stopped_dir=STOPPED_APP
         return int(bool(unhealthy))
     if action == "status":
         report = {"faults": status.state["faults"], "activity": status.state.get("activity", []),
+                  "maintenance": status.state.get("maintenance", {}),
                   "storage": {pool: storage.errors.get(pool, "mounted") for pool in storage.identities}, "apps": {}}
         for app in apps:
-            setup = app.root / "setup.json"
             report["apps"][app.app["name"]] = {
                 "healthy": app not in stopped and app not in unavailable and app.healthy(),
                 "stopped": app in stopped,
                 "active": app.state["active"], "pending": app.state["pending"],
                 "previous": app.state["previous"], "settings_pending": app.settings_pending(),
-                "setup": json.loads(setup.read_text()) if setup.exists() else None,
+                "setup": app.setup_status(),
                 "last_update": status.state.get("updates", {}).get(app.app["name"]),
             }
         print(json.dumps(report, indent=2))
         return int(bool(status.state["faults"] or storage.errors or unavailable))
     if action == "os-update":
         if any(a not in unavailable and (not a.state["active"] or not a.healthy()) for a in active_apps):
-            status.record("os", "OS update deferred: applications are unhealthy or not initialized")
-            status.flush()
-            return 1
-        try:
-            command("transactional-update", "--non-interactive", "--continue", "--drop-if-no-change",
-                    "cleanup", "dup", "reboot", timeout=10800)
-            status.record("os")
-        except (RuntimeError, OSError, subprocess.TimeoutExpired):
-            status.record("os", "Transactional OS update failed; previous system retained")
-            status.flush()
-            return 1
+            record_failure("os", "OS update deferred: applications are unhealthy or not initialized")
+        else:
+            try:
+                command("transactional-update", "--non-interactive", "--continue", "--drop-if-no-change",
+                        "cleanup", "dup", "reboot", timeout=10800)
+                status.record("os")
+            except (RuntimeError, OSError, subprocess.TimeoutExpired):
+                record_failure("os", "Transactional OS update failed; previous system retained")
+        status.record_maintenance(action, failures)
         status.flush()
-        return 0
-    failed = bool(storage.errors) or dns_failed
+        return int(bool(failures))
     for app in apps:
         name = app.app["name"]
         updating = action == "update" and (app_name is not None or app.app["auto_update"])
@@ -1381,30 +1420,32 @@ def operate(config, action, root=ROOT, *, app_name=None, stopped_dir=STOPPED_APP
             try:
                 app.setup()
                 status.record(name + ":setup")
-            except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
-                failed = True
-                status.record(name + ":setup", "Home Assistant initialization needs attention; see setup status")
+            except RuntimeError as error:
+                record_failure(name + ":setup", error)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                record_failure(name + ":setup", "Home Assistant setup could not be completed or its result could not be saved")
         except StorageUnavailable as error:
-            failed = True
             message = str(error)
             try:
                 app.stop()
             except (RuntimeError, OSError, subprocess.TimeoutExpired) as stop_error:
                 message += f". Failed to pause the service ({stop_error})"
-            status.record(name + ":runtime", message)
+            record_failure(name + ":runtime", message)
         except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
-            failed = True
             # Runtime exceptions never include command output/environment secrets.
-            status.record(name + (":update" if action == "update" else ":runtime"), str(error))
+            record_failure(name + (":update" if action == "update" else ":runtime"), error)
         if updating or action in APP_CONTROL_ACTIONS:
             try:
-                result = update_result if updating else ("failed" if name + ":runtime" in status.state["faults"] else "success")
+                app_failed = any(name + suffix in failures for suffix in (":runtime", ":setup"))
+                result = update_result if updating else ("failed" if app_failed else "success")
                 status.record_activity(name, action, result)
             except OSError:
-                failed = True
+                failures[name + ":activity"] = "Could not save the application activity result"
                 print(f"Could not save the activity result for {name}", file=sys.stderr)
+    if app_name is None and action in ("reconcile", "update"):
+        status.record_maintenance(action, failures)
     status.flush()
-    return int(failed)
+    return int(bool(failures))
 
 
 def main():

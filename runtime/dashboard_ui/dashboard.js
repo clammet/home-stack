@@ -1,6 +1,6 @@
 import {ago, alert, api, badge, btn, busy, card, confirmAction, date, div, el, hint, icon, input,
   modal, notify, readings, tool} from "./ui.js";
-import {addApplication, applications, appsPage, appTable} from "./apps.js";
+import {addApplication, appDiagnosticLink, applications, appsPage, appTable, setupProgress} from "./apps.js";
 import {accessPage, refreshAccess} from "./access.js";
 
 const root = document.querySelector("#root");
@@ -136,18 +136,23 @@ function storage(status) {
       hint(bytes(disk.used) + " used of " + bytes(disk.total))] :
       hint(state && state !== "mounted" ? state : "Capacity unavailable"));
   });
-  return card("Storage", div("pad stack", items), el("a", {href: "#diagnostics", "aria-label": "Host and disk diagnostics"}, icon("arrow-up-right")));
+  return card("Storage", div("pad stack", items),
+    el("a", {href: "#diagnostics/host", "aria-label": "Host and disk diagnostics"}, icon("arrow-up-right")));
 }
 
-function faults(status) {
+function recordedFaults(status) {
   const items = Object.entries(status.report?.faults || {});
   for (const [pool, state] of Object.entries(status.report?.storage || {})) {
     if (state !== "mounted" && !items.some(([name]) => name === "storage:" + pool)) items.push(["storage:" + pool, state]);
   }
-  if (!items.length) return null;
-  return div("faults", div("between", div("inline", icon("triangle-alert"), el("strong", "", "Recorded faults")),
-    el("a", {href: "#diagnostics"}, "Diagnostics", icon("arrow-right", 15))),
-  items.map(([name, text]) => el("p", "", el("strong", "", name), " · ", text)));
+  return items;
+}
+
+function faultDetails(items, list) {
+  return items.map(([name, text]) => {
+    const app = list.find(app => name.startsWith(app.name + ":"));
+    return el("p", "", el("strong", "", app ? el("a", {href: appDiagnosticLink(app.name)}, name) : name), " · ", text);
+  });
 }
 
 function activity(ctx) {
@@ -177,6 +182,22 @@ const jobs = {
 };
 
 const maintenanceRunning = state => ["activating", "active", "deactivating", "reloading"].includes(state?.ActiveState);
+const jobDiagnosticLink = key => "#diagnostics/job/" + key;
+
+function jobStatus(state) {
+  if (state?.LoadState !== "loaded") return ["Unavailable", ""];
+  if (maintenanceRunning(state)) return ["Running", "info"];
+  if (busy(state)) return ["Queued", "info"];
+  return state.ActiveState === "failed" ? ["Failed", "bad"] : ["Idle", ""];
+}
+
+function unitOutcome(state) {
+  return [
+    state?.Result && state.Result !== "success" && state.Result,
+    state?.ExecMainCode === "1" && "Exit status " + state.ExecMainStatus,
+    ["2", "3"].includes(state?.ExecMainCode) && "Signal " + state.ExecMainStatus,
+  ].filter(Boolean).join(" · ");
+}
 
 function maintenanceNotice(status) {
   const running = Object.entries(status.actions)
@@ -226,13 +247,9 @@ function maintenance(ctx) {
   card("Maintenance jobs", div("", Object.entries(ctx.status.actions).map(([key, unit]) => {
     const state = ctx.status.units[unit];
     const [title, description, glyph] = jobs[key];
-    const running = maintenanceRunning(state);
-    const queued = !running && busy(state);
-    const loaded = state?.LoadState === "loaded";
-    const failed = state?.ActiveState === "failed";
+    const [label, tone] = jobStatus(state);
     return div("row", div("inline", div("app-icon blue", icon(glyph)), div("", el("strong", "", title), hint(description))),
-      div("actions", badge(!loaded ? "Unavailable" : running ? "Running" : queued ? "Queued" : failed ? "Failed" : "Idle",
-        running || queued ? "info" : failed ? "bad" : ""),
+      div("actions", el("a", {href: jobDiagnosticLink(key), "aria-label": title + " diagnostics · " + label}, badge(label, tone)),
         btn("Run", "play", async event => {
           const button = event.currentTarget;
           if (!await confirmAction(title + "?", description, "Run now")) return;
@@ -243,26 +260,98 @@ function maintenance(ctx) {
             ctx.refresh();
           } catch (error) { notify(error.message, true); }
           finally { button.disabled = false; }
-        }, "", {disabled: running || queued || !loaded, "aria-label": title})));
+        }, "", {disabled: label === "Running" || label === "Queued" || label === "Unavailable", "aria-label": title})));
   }))));
 }
 
-function diagnostics(ctx) {
+const diagnosticChecks = {
+  host: ["Host and disks", "hard-drive"], containers: ["Containers", "boxes"], network: ["Network", "network"],
+  timers: ["Timers", "timer"], journal: ["Maintenance journal", "scroll-text"],
+};
+
+function diagnosticProblems(ctx, list) {
+  const {status} = ctx;
+  const failed = Object.entries(status.actions).filter(([, unit]) => status.units[unit]?.ActiveState === "failed");
+  const apps = list.filter(app => app.needsAttention);
+  const faults = recordedFaults(status);
+  if (!failed.length && !apps.length && !faults.length) {
+    return hint(status.report ? "No current problems reported." : "Waiting for the controller status report.");
+  }
+  return div("stack",
+    failed.length > 0 && div("stack small", el("h3", "", "Failed maintenance jobs"), failed.map(([key, unit]) => {
+      const state = status.units[unit];
+      const record = status.report?.maintenance?.[key];
+      const causes = record?.invocation && record.invocation === state.InvocationID ?
+        Object.values(record.failures) : [];
+      return div("diagnostic-item",
+        el("a", {href: jobDiagnosticLink(key)}, jobs[key][0], icon("arrow-right", 15)),
+        hint(causes[0] || unitOutcome(state) || state.SubState));
+    })),
+    apps.length > 0 && div("stack small", el("h3", "", "Applications needing attention"), apps.map(app =>
+      div("diagnostic-item", el("a", {href: appDiagnosticLink(app.name)}, app.label, icon("arrow-right", 15)),
+        hint([app.state, app.outcome === "Check failed" && app.outcome,
+          app.report?.setup?.status === "error" && "Setup failed"].filter(Boolean).join(" · "))))),
+    faults.length > 0 && div("stack small", el("h3", "", "Current recorded faults"), faultDetails(faults, list)));
+}
+
+function jobDiagnostic(status, key, list) {
+  const unit = status.actions[key];
+  const state = status.units[unit];
+  const [label, tone] = jobStatus(state);
+  const outcome = unitOutcome(state);
+  const record = status.report?.maintenance?.[key];
+  const matches = record?.invocation && record.invocation === state?.InvocationID;
+  const faults = recordedFaults(status);
+  return div("stack", div("stack small",
+    div("between wrap", el("h3", "", jobs[key][0]), badge(label, tone)),
+    hint([unit, outcome, state?.ExecMainExitTimestamp].filter(Boolean).join(" · "))),
+    record && div("stack small",
+      el("h3", "", matches ? "Controller result" : "Last saved controller result"),
+      hint(date(record.time)),
+      Object.keys(record.failures).length ? faultDetails(Object.entries(record.failures), list) :
+        hint("The controller completed without errors.")),
+    label === "Failed" && !matches && div("stack small",
+      hint(status.report ? "There is no saved controller result for this attempt." : "The controller report is unavailable."),
+      faults.length > 0 && el("h3", "", "Current recorded faults"), faultDetails(faults, list)));
+}
+
+function appDiagnostic(ctx, app) {
+  const {report, units} = app;
+  const evidence = [...new Set(Object.values(units).filter(Boolean))].map(unit => {
+    const state = ctx.status.units[unit];
+    return state?.ActiveState === "failed" && hint([unit, unitOutcome(state), state.ExecMainExitTimestamp].filter(Boolean).join(" · "));
+  });
+  return div("stack", div("between wrap", el("h3", "", app.label), badge(app.state, app.tone)),
+    hint(["Image check", app.outcome, app.last && date(app.last.time)].filter(Boolean).join(" · ")),
+    evidence, report?.setup && setupProgress(report.setup),
+    recordedFaults(ctx.status).filter(([key]) => key.startsWith(app.name + ":"))
+      .map(([key, message]) => alert(key + " · " + message)));
+}
+
+function diagnostics(ctx, list) {
+  const [view, key] = ctx.diagnostic;
+  const app = view === "app" && list.find(a => a.name === key);
+  const job = view === "job" && Object.hasOwn(ctx.status.actions, key);
+  const check = Object.hasOwn(diagnosticChecks, view);
+  const selected = check ? view : "";
+  const options = div("diagnostic-options", Object.entries({problems: ["Problems", "triangle-alert"], ...diagnosticChecks})
+    .map(([id, [name, glyph]]) => el("a", {class: "btn", href: id === "problems" ? "#diagnostics" : "#diagnostics/" + id,
+      "aria-current": (selected || "problems") === id ? "page" : null}, icon(glyph, 16), name)));
+  const summary = div("diagnostic-summary");
+  ctx.updateDiagnostic = nextList => {
+    const nextApp = app && nextList.find(a => a.name === key);
+    const content = check ? null : job && Object.hasOwn(ctx.status.actions, key) ? jobDiagnostic(ctx.status, key, nextList) :
+      nextApp ? appDiagnostic(ctx, nextApp) : diagnosticProblems(ctx, nextList);
+    if (content && !summary.firstChild?.isEqualNode(content)) summary.replaceChildren(content);
+  };
+  ctx.updateDiagnostic(list);
   const results = div("diagnostic-results");
-  const panel = div("diagnostic-options");
-  const options = {host: ["Host and disks", "hard-drive"], containers: ["Containers", "boxes"], network: ["Network", "network"],
-    timers: ["Timers", "timer"], journal: ["Maintenance journal", "scroll-text"]};
-  function run(key) {
-    ctx.diagnostic = key;
-    for (const item of panel.children) item.setAttribute("aria-pressed", String(item.dataset.key === key));
-    readings(results, "diagnostic", key);
-  }
-  for (const [key, [name, glyph]] of Object.entries(options)) {
-    panel.append(btn(name, glyph, () => run(key), "", {"data-key": key}));
-  }
-  run(ctx.diagnostic || "host");
-  return card("Appliance diagnostics", div("pad stack", panel, results),
-    btn("Run again", "refresh-cw", () => run(ctx.diagnostic)));
+  const run = check ? () => readings(results, "diagnostic", view) : job ? () => readings(results, "diagnostic", "job-" + key) :
+    app ? () => readings(results, "app-journal", app.name) : null;
+  run?.();
+  return card("Appliance diagnostics", div("pad stack", options, summary,
+    (job || app) && el("h3", "", "Journal for this boot"), run && results),
+    run && btn(check ? "Run again" : "Reload journal", "refresh-cw", run));
 }
 
 function render(ctx) {
@@ -292,18 +381,24 @@ function render(ctx) {
   ctx.shell.querySelector("#app-count").textContent = list.length;
   ctx.server.replaceChildren(icon("server", 17), el("strong", "", status.hostname), status.address ? el("span", "", status.address) : "");
   const add = btn("Add application", "plus", () => addApplication(ctx), "primary");
-  const problems = faults(status);
-  const issues = problems || list.some(a => a.needsAttention) ||
+  const faults = recordedFaults(status);
+  const problems = faults.length > 0 && div("faults",
+    div("between", div("inline", icon("triangle-alert"), el("strong", "", "Recorded faults")),
+      el("a", {href: "#diagnostics"}, "Diagnostics", icon("arrow-right", 15))),
+    faultDetails(faults, list));
+  const issues = faults.length > 0 || list.some(a => a.needsAttention) ||
     Object.values(status.actions).some(unit => status.units[unit]?.ActiveState === "failed");
   const allHealthy = status.report && !ctx.error && list.every(a => a.tone === "good");
-  const indicator = issues ? badge("Needs attention", "bad") : allHealthy ? badge("All systems operational", "good") : null;
+  const indicator = issues ? el("a", {href: "#diagnostics"}, badge("Needs attention", "bad")) :
+    allHealthy ? badge("All systems operational", "good") : null;
   const top = div("page-title", div("inline wrap", heading, page === "overview" && indicator),
     ["overview", "applications"].includes(page) && add);
   const notices = [ctx.error && alert(ctx.error), maintenanceNotice(status),
     status.message && !status.maintenance_blocked && alert(status.message, "info"),
-    ["overview", "diagnostics", "applications"].includes(page) && problems].filter(Boolean);
-  if (page === "diagnostics" && ctx.diagnostics) {
-    ctx.diagnostics.querySelector(".notices").replaceChildren(...notices);
+    ["overview", "applications"].includes(page) && problems].filter(Boolean);
+  if (page === "diagnostics" && ctx.updateDiagnostic) {
+    main.querySelector(".notices").replaceChildren(...notices);
+    ctx.updateDiagnostic(list);
     return;
   }
   const focus = main.contains(document.activeElement) ? document.activeElement : null;
@@ -319,10 +414,7 @@ function render(ctx) {
     case "applications": items.push(appsPage(ctx, list)); break;
     case "access": items.push(accessPage(ctx)); break;
     case "maintenance": items.push(maintenance(ctx)); break;
-    case "diagnostics":
-      ctx.diagnostics = main;
-      items.push(diagnostics(ctx));
-      break;
+    case "diagnostics": items.push(diagnostics(ctx, list)); break;
   }
   main.replaceChildren(...items);
   if (detailsOpen && main.querySelector(".disclosure")) main.querySelector(".disclosure").open = true;
@@ -369,10 +461,11 @@ async function refresh(ctx, manual = false) {
 
 function navigate(ctx) {
   if (!ctx || !ctx.active()) return;
-  const name = location.hash.slice(1);
+  const [name, ...diagnostic] = location.hash.slice(1).split("/");
   ctx.page = ctx.session.setup ? "access" :
     Object.hasOwn(pages, name) && (name !== "access" || ctx.session.proxy) ? name : "overview";
-  ctx.diagnostics = null;
+  ctx.diagnostic = diagnostic;
+  ctx.updateDiagnostic = null;
   for (const dialog of document.querySelectorAll("dialog")) dialog.close();
   if (ctx.page === "access") refreshAccess(ctx);
   if (ctx.page === "maintenance") runtime(ctx);

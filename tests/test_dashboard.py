@@ -151,6 +151,19 @@ class DashboardOperationTests(unittest.TestCase):
         run.assert_called_once_with("systemctl", "--no-ask-password", "--no-block", "start", "--",
                                     "home-stack-update.service")
 
+    @patch("runtime.dashboard_ops.run")
+    def test_job_diagnostics_read_only_the_configured_units(self, run):
+        config = {"storage": {}, "apps": []}
+        for operation in ("diagnostic:job-sshd", "diagnostic:job-usb-scrub", "diagnostic:job-update --all"):
+            self.assertEqual(dispatch(operation, config, False)[0], 404)
+        run.assert_not_called()
+        run.return_value = subprocess.CompletedProcess([], 0, stdout="-- No entries --\n", stderr="")
+        code, response = dispatch("diagnostic:job-update", config, False)
+        self.assertEqual(code, 200)
+        run.assert_called_once_with("journalctl", "--boot", "--no-pager", "--lines=100", "--output=short-iso",
+                                    "--unit=home-stack-update.service")
+        self.assertEqual(response["readings"][0]["code"], 0)
+
     @patch("runtime.dashboard_ops.units_status", return_value={})
     @patch("runtime.dashboard_ops.run")
     def test_manual_updates_only_queue_enabled_apps_by_exact_name(self, run, units):

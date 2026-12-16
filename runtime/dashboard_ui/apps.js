@@ -17,6 +17,29 @@ const verbs = {start: "Start", restart: "Restart", stop: "Stop", update: "Check 
 const glyphs = {start: "play", restart: "rotate-cw", stop: "square", update: "cloud-download"};
 const results = {"up-to-date": "Up to date", updated: "Updated", failed: "Check failed"};
 
+export const appDiagnosticLink = name => "#diagnostics/app/" + name;
+
+export function setupProgress(setup) {
+  const descriptions = {
+    setup_timed_out: "The setup process timed out.",
+    setup_could_not_start: "Home Stack could not start the setup process.",
+    setup_result_unavailable: "The setup process returned no usable status.",
+  };
+  const errors = setup.errors || [];
+  const pending = setup.pending || [];
+  return div("stack small", div("between wrap", el("h3", "", "Home Assistant setup"),
+    badge({error: "Failed", waiting: "Waiting", complete: "Complete"}[setup.status] || setup.status,
+      setup.status === "error" ? "bad" : setup.status === "complete" ? "good" : "info")),
+    errors.length > 0 && el("ul", "diagnostic-errors", errors.map(code => {
+      const target = setup.collision_targets?.[code];
+      const message = code.startsWith("entity_name_collision:") ?
+        (target ? [el("code", "", target), " is already assigned to another entity."] :
+          "The requested entity ID is already assigned to another entity.") : descriptions[code];
+      return el("li", "", message, message && " ", el("code", "", code));
+    })),
+    pending.length > 0 && hint("Waiting for " + pending.join(", ")));
+}
+
 export function applications(ctx) {
   const {status: s, session} = ctx;
   return Object.entries(s.app_controls).map(([name, controls]) => {
@@ -109,10 +132,13 @@ export function appTable(ctx, list) {
       }
       return div("app-row", div("app-name", el("button", {type: "button", class: "text-btn", onclick: show,
         "aria-label": "Details for " + app.label}, identity(app)), open),
-        div("state", badge(app.state, app.tone), app.report?.settings_pending && hint("Settings pending"),
-          app.report?.setup && app.report.setup.status !== "complete" && hint("Setup · " + app.report.setup.status)),
+        div("state", app.failed ? el("a", {href: appDiagnosticLink(app.name)}, badge(app.state, app.tone)) : badge(app.state, app.tone),
+          app.report?.settings_pending && hint("Settings pending"),
+          app.report?.setup?.status === "error" ? el("a", {href: appDiagnosticLink(app.name), class: "bad-text"},
+            "Setup failed") : app.report?.setup?.status === "waiting" && hint("Setup waiting")),
         el("div", {class: "last-check", title: app.last && date(app.last.time)},
-          app.last && ago(app.last.time), el("span", app.outcome === "Check failed" ? "bad-text" : "muted", app.outcome)),
+          app.last && ago(app.last.time), app.outcome === "Check failed" ?
+            el("a", {href: appDiagnosticLink(app.name), class: "bad-text"}, app.outcome) : el("span", "muted", app.outcome)),
         controls(ctx, app));
     }));
 }
@@ -157,7 +183,7 @@ function overview(ctx, app, close) {
       detail("Update check", [app.outcome, app.last && date(app.last.time)].filter(Boolean).join(" · "))),
     app.isFleet && hint(info.image ? "Fleet validates its controller image during service startup. It can fall back to the local image." :
       "Fleet was provisioned with a local controller image. No registry is configured."),
-    report?.setup && div("stack small", el("h3", "", "Home Assistant setup"), el("pre", "", JSON.stringify(report.setup, null, 2))),
+    report?.setup && setupProgress(report.setup),
     report && ["active", "pending", "previous"].filter(key => report[key]).map(key =>
       el("details", "disclosure", el("summary", "", key[0].toUpperCase() + key.slice(1) + " generation"),
         el("pre", "", JSON.stringify(report[key], null, 2)))));

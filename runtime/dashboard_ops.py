@@ -35,7 +35,9 @@ def run(*args, timeout=5):
 
 
 def units_status(units):
-    result = run("systemctl", "show", "--no-pager", "--property=Id,LoadState,ActiveState,SubState,Result,Job",
+    result = run("systemctl", "show", "--no-pager",
+                 "--property=Id,LoadState,ActiveState,SubState,Result,Job,InvocationID,"
+                 "ExecMainCode,ExecMainStatus,ExecMainExitTimestamp",
                  "--", *units)
     states = {}
     for block in result.stdout.strip().split("\n\n"):
@@ -200,6 +202,8 @@ def diagnostic(name, units):
         try:
             result = run(*args)
             output = (result.stdout + result.stderr).strip()
+            if name == "journal" and result.returncode == 0 and output in ("", "-- No entries --"):
+                output = "No entries were retained for these units in the current boot. Check the appliance logging policy."
             readings.append({"name": " ".join(args), "code": result.returncode, "output": output[:24000]})
         except (OSError, subprocess.TimeoutExpired):
             readings.append({"name": " ".join(args), "code": 1, "output": "Command failed to start or timed out."})
@@ -309,6 +313,9 @@ def dispatch(request, config, fleet, settings=None):
         return 200, overview(config, actions, app_updates, app_controls, services)
     kind, _, key = request.partition(":")
     if kind == "diagnostic":
+        if key.startswith("job-"):
+            unit = actions.get(key.removeprefix("job-"))
+            return diagnostic("journal", [unit]) if unit else (404, {"error": "Unknown maintenance job."})
         return diagnostic(key, [*services, "health-checker.service", runtime_update.UNIT])
     if kind == "app-journal" and key in app_controls:
         jobs = list(dict.fromkeys(app_controls[key].values()))

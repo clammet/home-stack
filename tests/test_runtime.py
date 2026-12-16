@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import struct
+import subprocess
 import tempfile
 import time
 import unittest
@@ -344,6 +345,45 @@ class DeploymentTests(unittest.TestCase):
         with patch.object(runtime.App, 'reconcile'):
             runtime.operate(self.config, 'reconcile', self.root)
         self.assertIn('pihole:update', json.loads(status.path.read_text())['faults'])
+
+    def test_maintenance_preserves_setup_failure_separately_from_image_check(self):
+        app = self.config['apps'][1]
+        self.config['apps'] = [app]
+        app['setup'] = {'entities': [{'entity_id': 'sensor.temperature'}]}
+        progress = {'status': 'error', 'pending': [], 'errors': ['entity_name_collision:0']}
+        result = subprocess.CompletedProcess([], 0, stdout=json.dumps(progress), stderr='private initializer output')
+        with patch.object(runtime, 'CONFIG', Path(runtime.__file__).with_name('config.json')), \
+                patch.object(runtime.App, 'reconcile'), patch.object(runtime.App, 'update'), \
+                patch.object(runtime.subprocess, 'run', return_value=result) as initialize, \
+                patch.dict(os.environ, INVOCATION_ID='image-update'):
+            self.assertEqual(runtime.operate(self.config, 'update', self.root), 1)
+            saved = json.loads((self.root / 'status.json').read_text())
+            failure = saved['maintenance']['update']
+            self.assertEqual(failure['invocation'], 'image-update')
+            self.assertIn('entity_name_collision:0', failure['failures']['homeassistant:setup'])
+            self.assertEqual(saved['updates']['homeassistant']['result'], 'up-to-date')
+            self.assertNotIn('private initializer output', json.dumps(saved))
+
+            with patch.object(runtime.App, 'healthy', return_value=True), patch('builtins.print') as output:
+                self.assertEqual(runtime.operate(self.config, 'status', self.root), 1)
+                report = json.loads(output.call_args.args[0])
+            self.assertEqual(report['apps']['homeassistant']['setup']['collision_targets'],
+                             {'entity_name_collision:0': 'sensor.temperature'})
+
+            initialize.side_effect = subprocess.TimeoutExpired('podman', 120)
+            with patch.dict(os.environ, INVOCATION_ID='app-reconcile'):
+                self.assertEqual(runtime.operate(self.config, 'reconcile', self.root), 1)
+                saved = json.loads((self.root / 'status.json').read_text())
+                self.assertIn('setup_timed_out', saved['maintenance']['reconcile']['failures']['homeassistant:setup'])
+                self.assertEqual(saved['maintenance']['update'], failure)
+
+                initialize.side_effect = None
+                initialize.return_value.stdout = json.dumps({'status': 'complete', 'pending': [], 'errors': []})
+                self.assertEqual(runtime.operate(self.config, 'reconcile', self.root), 0)
+                saved = json.loads((self.root / 'status.json').read_text())
+                self.assertEqual(saved['maintenance']['reconcile']['failures'], {})
+                self.assertEqual(saved['maintenance']['update'], failure)
+                self.assertNotIn('homeassistant:setup', saved['faults'])
 
     def test_notifications_are_change_only_and_retryable(self):
         status = runtime.Status(self.config, self.root)

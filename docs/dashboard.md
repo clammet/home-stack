@@ -6,7 +6,13 @@ MicroOS runs the dashboard directly as the `home-stack-dashboard.service` system
 
 **Applications** lets you search by name or image and filter by status. Select an application name for its controls, latest update result, Home Assistant setup progress where applicable, and active, pending and previous generations. The arrow next to a healthy web app opens its gateway hostname or its permitted LAN endpoint. The PXE Fleet link uses the existing Home Stack passkey session. See [Fleet dashboard access](pxe-fleet.md#client-dashboard-access).
 
-**Maintenance** runs recovery, automatic container updates, MicroOS updates and, on appliances with a USB mirror, a scrub. An accepted action is queued in systemd. The status banner names the running maintenance jobs and links to Maintenance. **Diagnostics** runs fixed checks for the host and disks, containers, networking, timers, and the maintenance journal. Each application's **Journal** tab filters the current boot to its lifecycle and update units. Journal entries depend on the appliance logging policy. The recent activity list stores the last 24 controller actions and update results independently of the journal.
+**Maintenance** runs recovery, automatic container updates, MicroOS updates and, on appliances with a USB mirror, a scrub. An accepted action is queued in systemd. The status banner names the running maintenance jobs and links to Maintenance.
+
+**Diagnostics** opens on **Problems**, with links from failed maintenance jobs, application setup errors and failed application checks to their details. A job's status badge opens its systemd result, exit status and journal. Reconcile, container updates and MicroOS updates save the result of their latest controller run independently of the journal. When a run predates that reporting or exits before saving a result, the page shows the current recorded faults alongside the systemd result.
+
+Home Assistant setup details show the failing steps and the requested entity ID from the current manifest for each name collision. A healthy Home Assistant container can still report a setup failure. Reconcile and Update containers both run setup, so they can both fail while all image checks report **Up to date**.
+
+Diagnostics also runs fixed checks for the host and disks, containers, networking, timers, and the maintenance journal. Job journals and each application's **Journal** tab use the current boot. The appliance logging policy controls which entries are retained. Recent activity stores the last 24 controller actions and image update results.
 
 ## Add an application
 
