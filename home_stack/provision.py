@@ -458,6 +458,9 @@ mkdir -p /etc/ssh/sshd_config.d
 printf 'PasswordAuthentication no\\nKbdInteractiveAuthentication no\\nPermitRootLogin prohibit-password\\n' > /etc/ssh/sshd_config.d/home-stack.conf
 """
     if any(a["kind"] == "homeassistant" for a in apps):
+        drop_in = runtime_bundle.BLUETOOTH_DROP_IN
+        write(payload, drop_in.name, runtime_bundle.BLUETOOTH_ORDERING, 0o644)
+        script += f"install -Dm644 payload/{drop_in.name} {Path(os.sep) / drop_in}\n"
         script += "systemctl enable bluetooth.service\n"
     if config["ssh_authorized_keys"]:
         script += "install -d -m 700 /root/.ssh\ninstall -m 600 payload/authorized_keys /root/.ssh/authorized_keys\nsystemctl enable sshd.service\n"

@@ -24,6 +24,10 @@ MAX_BUNDLE = 2 * 1024 * 1024
 TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", re.ASCII)
 INSTALLER = "runtime/runtime_bundle.py"
 UPDATE_UNIT = "home-stack-runtime-install.service"
+BLUETOOTH_DROP_IN = Path("etc/systemd/system/home-stack.service.d/80-bluetooth.conf")
+BLUETOOTH_UNIT = "units/" + BLUETOOTH_DROP_IN.name
+# Home Assistant checks the adapter during startup, so start BlueZ before the container.
+BLUETOOTH_ORDERING = "[Unit]\nWants=bluetooth.service\nAfter=bluetooth.service\n"
 UPDATE_SERVICE = """[Unit]
 Description=Install a Home Stack runtime release
 Wants=network-online.target
@@ -99,6 +103,7 @@ def make_bundle(tag, output):
              for name in {*CORE, *DASHBOARD, *PROXY, *JELLYFIN, "runtime_update.py"}}
     files[INSTALLER] = Path(__file__).read_bytes()
     files[f"units/{UPDATE_UNIT}"] = UPDATE_SERVICE.encode()
+    files[BLUETOOTH_UNIT] = BLUETOOTH_ORDERING.encode()
     for variant in ("default", "gateway"):
         files.update({f"units/{variant}/{name}": unit.encode()
                       for name, unit in controller_units(variant == "gateway").items()})
@@ -145,9 +150,10 @@ def read_bundle(bundle, tag, digest):
     additions = {"runtime/applications.py", "runtime/dashboard_apps.py",
                  *(f"runtime/dashboard_ui/{name}" for name in
                    ("ui.js", "apps.js", "access.js", "lucide.svg", "inter.woff2", "licenses.txt"))}
-    manifests = (updatable, updatable - additions, current - additions, expected - additions)
+    latest = updatable | {BLUETOOTH_UNIT}
+    manifests = (latest, updatable, updatable - additions, current - additions, expected - additions)
     files = archive_files(bundle, digest)
-    for name in files.keys() - updatable:
+    for name in files.keys() - latest:
         raise ValueError(f"Unexpected runtime archive entry {name!r}")
     if files.keys() not in manifests or json.loads(files["release.json"]) != {"format": 1, "tag": tag}:
         raise ValueError("Runtime archive is incomplete or has an unsupported release manifest")
@@ -218,6 +224,8 @@ def install_bundle(bundle, tag, digest, root):
         unit = f"units/{variant}/{name}"
         if unit in files:
             replace_file(root / "etc/systemd/system" / name, files[unit], 0o644)
+    if BLUETOOTH_UNIT in files and any(app["enabled"] and app["kind"] == "homeassistant" for app in config["apps"]):
+        replace_file(root / BLUETOOTH_DROP_IN, files[BLUETOOTH_UNIT], 0o644)
     if settings is not None and INSTALLER in files:
         replace_file(root / "etc/systemd/system" / UPDATE_UNIT, files[f"units/{UPDATE_UNIT}"], 0o644)
     modules = "import controller, ha_setup"
