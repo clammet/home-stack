@@ -83,6 +83,34 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(self.app.state['active']['image'], 'new')
         self.assertIsNone(self.app.state['pending'])
 
+    def test_app_controls_keep_the_active_generation_and_respect_a_manual_stop(self):
+        self.app.deploy('old')
+        active = copy.deepcopy(self.app.state['active'])
+        stopped_dir = self.root / 'stopped'
+        self.config['apps'] = self.config['apps'][:1]
+        with patch.object(runtime, 'App', return_value=self.app), \
+                patch.object(self.app, 'pull_images') as pull, \
+                patch.object(self.app, 'start', wraps=self.app.start) as start:
+            def operate(action, name=None):
+                return runtime.operate(self.config, action, self.root, app_name=name, stopped_dir=stopped_dir)
+
+            self.assertEqual(operate('stop', 'pihole'), 0)
+            self.assertIsNone(self.app.running)
+            self.assertTrue((stopped_dir / 'pihole').exists())
+            self.assertEqual(operate('reconcile'), 0)
+            self.assertEqual(operate('update'), 0)
+            self.assertEqual(operate('check'), 0)
+            pull.assert_not_called()
+            start.assert_not_called()
+
+            self.assertEqual(operate('start', 'pihole'), 0)
+            self.assertFalse((stopped_dir / 'pihole').exists())
+            self.assertEqual(operate('restart', 'pihole'), 0)
+            self.assertEqual([call.args for call in start.call_args_list], [(active,), (active,)])
+            self.assertEqual(self.app.state['active'], active)
+            self.assertEqual((self.app.data(active) / 'database').read_text(), 'old')
+            pull.assert_not_called()
+
     def test_home_assistant_recreates_when_a_configured_serial_device_appears(self):
         config = copy.deepcopy(self.config)
         ha = next(app for app in config['apps'] if app['kind'] == 'homeassistant')

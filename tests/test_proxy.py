@@ -226,11 +226,13 @@ class SetupBoundaryTests(unittest.TestCase):
                 self.assertEqual(request(backend, host, "/api/proxy")[0], 401)
                 self.assertEqual(request(backend, host, "/api/proxy/routes", {}, settings["origin"])[0], 401)
                 self.assertEqual(request(backend, host, "/api/app-update", {"name": "ha"}, settings["origin"])[0], 401)
+                control = {"name": "pxe-fleet.service", "action": "restart"}
+                self.assertEqual(request(backend, host, "/api/app-control", control, settings["origin"])[0], 401)
                 self.assertEqual(request(port, local, "/api/enrollment-code", {}, settings["origin"])[0], 403)
                 self.assertEqual(request(port, local, "/api/proxy/request", {"agree": True}, "https://evil.test")[0], 403)
                 for path in ("/api/status", "/api/auth-export"):
                     self.assertEqual(request(port, local, path)[0], 404)
-                for path in ("/api/action", "/api/app-update", "/api/proxy/routes", "/api/passkey/begin"):
+                for path in ("/api/action", "/api/app-update", "/api/app-control", "/api/proxy/routes", "/api/passkey/begin"):
                     self.assertEqual(request(port, local, path, {}, "http://" + local)[0], 404)
                 operation.assert_not_called()
                 self.assertEqual(json.loads(request(port, local, "/api/proxy")[1])["key"], "proxy:certificate")
@@ -245,6 +247,11 @@ class SetupBoundaryTests(unittest.TestCase):
                                              settings["origin"])[0], 400)
                     response = request(backend, host, "/api/app-update", app, settings["origin"])
                     self.assertEqual(json.loads(response[1]), {"key": "app-update:" + app["name"]})
+                    self.assertEqual(request(backend, host, "/api/app-control", control, "https://evil.test")[0], 403)
+                    invalid = dict(control, action="enable")
+                    self.assertEqual(request(backend, host, "/api/app-control", invalid, settings["origin"])[0], 400)
+                    response = request(backend, host, "/api/app-control", control, settings["origin"])
+                    self.assertEqual(json.loads(response[1]), {"key": "app-control:restart:pxe-fleet.service"})
 
 
 class Echo(BaseHTTPRequestHandler):

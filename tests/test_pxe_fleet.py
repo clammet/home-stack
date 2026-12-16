@@ -228,7 +228,7 @@ esac
                 self.assertIn("Environment=PXE_FLEET_DASHBOARD_BIND=off", unit)
                 self.assertNotIn("Environment=PXE_FLEET_DASHBOARD_PORT", unit)
                 self.assertEqual("Environment=PXE_FLEET_DASHBOARD_SOCKET=" in unit, fleet_enabled)
-                self.assertEqual("install -d -m 2750 -g home-stack-dashboard" in unit, fleet_enabled)
+                self.assertEqual("RuntimeDirectoryMode=2750\nGroup=home-stack-dashboard" in unit, fleet_enabled)
                 mount_mode = "rw" if fleet_enabled else "ro"
                 self.assertIn(f"Volume=%E/pxe-fleet:/config:{mount_mode}", unit)
                 if dashboard_enabled:

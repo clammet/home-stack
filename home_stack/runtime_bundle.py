@@ -22,11 +22,17 @@ LOCK = Path("run/home-stack.lock")
 MAX_BUNDLE = 2 * 1024 * 1024
 TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", re.ASCII)
 
+APP_CONTROL_UNITS = {
+    "home-stack-app-start@.service": "start --app %i",
+    "home-stack-app-stop@.service": "stop --app %i",
+    "home-stack-app-restart@.service": "restart --app %i",
+}
 CONTROLLER_ACTIONS = {
     "home-stack.service": "reconcile",
     "home-stack-update.service": "update",
     "home-stack-update@.service": "update --app %i",
     "home-stack-os-update.service": "os-update",
+    **APP_CONTROL_UNITS,
 }
 CORE = {name: (Path("etc/home-stack") / name, 0o644)
         for name in ("controller.py", "ha_setup.py", "images.py", "storage.py", "web.py")}
@@ -51,8 +57,8 @@ def controller_units(subdomains):
     units = {}
     for unit, action in CONTROLLER_ACTIONS.items():
         boot_check = "After=health-checker.service\n" if action != "reconcile" else ""
-        template = unit == "home-stack-update@.service"
-        description = "update for %i" if template else action
+        template = unit.endswith("@.service")
+        description = action.split()[0] + " for %i" if template else action
         install = "" if template else "[Install]\nWantedBy=multi-user.target\n"
         units[unit] = f"""[Unit]
 Description=Home Stack {description}
@@ -96,15 +102,18 @@ def read_bundle(bundle, tag, digest):
     if len(raw) > MAX_BUNDLE or hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError("Runtime archive failed the transfer integrity check")
     expected = {f"runtime/{name}" for name in {*CORE, *DASHBOARD, *PROXY, *JELLYFIN}}
-    expected.update(f"units/{variant}/{name}" for variant in ("default", "gateway") for name in CONTROLLER_ACTIONS)
+    for variant in ("default", "gateway"):
+        expected.update(f"units/{variant}/{name}" for name in CONTROLLER_ACTIONS if name not in APP_CONTROL_UNITS)
+    control_units = {f"units/{variant}/{name}" for variant in ("default", "gateway") for name in APP_CONTROL_UNITS}
     expected.add("release.json")
+    current = expected | control_units
     files = {}
     with tarfile.open(fileobj=BytesIO(raw), mode="r|gz") as archive:
         for member in archive:
-            if member.name not in expected or member.name in files or not member.isfile() or member.size > MAX_BUNDLE:
+            if member.name not in current or member.name in files or not member.isfile() or member.size > MAX_BUNDLE:
                 raise ValueError(f"Unexpected runtime archive entry {member.name!r}")
             files[member.name] = archive.extractfile(member).read()
-    if files.keys() != expected or json.loads(files["release.json"]) != {"format": 1, "tag": tag}:
+    if files.keys() not in (expected, current) or json.loads(files["release.json"]) != {"format": 1, "tag": tag}:
         raise ValueError("Runtime archive is incomplete or has an unsupported release manifest")
     return files
 
@@ -149,7 +158,9 @@ def install_bundle(bundle, tag, digest, root):
         replace_file(root / path, files[f"runtime/{name}"], mode)
     variant = "gateway" if "gateway_hosts" in config else "default"
     for name in CONTROLLER_ACTIONS:
-        replace_file(root / "etc/systemd/system" / name, files[f"units/{variant}/{name}"], 0o644)
+        unit = f"units/{variant}/{name}"
+        if unit in files:
+            replace_file(root / "etc/systemd/system" / name, files[unit], 0o644)
     modules = "import controller, ha_setup"
     if settings is not None:
         modules += ", dashboard_ops"

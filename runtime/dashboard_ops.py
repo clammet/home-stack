@@ -1,4 +1,5 @@
 """Serve fixed appliance operations over a group-restricted systemd socket."""
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -7,11 +8,11 @@ import subprocess
 import sys
 
 if __package__:
-    from .controller import CONFIG, ROOT
+    from .controller import APP_CONTROL_ACTIONS, CONFIG, ROOT
     from .storage import StorageUnavailable, child_path
     from .web import appliance_ipv4, web_endpoints
 else:
-    from controller import CONFIG, ROOT
+    from controller import APP_CONTROL_ACTIONS, CONFIG, ROOT
     from storage import StorageUnavailable, child_path
     from web import appliance_ipv4, web_endpoints
 
@@ -22,6 +23,7 @@ MAINTENANCE = {
     "usb-scrub": "home-stack-usb-scrub.service",
 }
 WEB_PATHS = {"pihole": "/admin/", "openwisp": "/admin/", "transmission": "/transmission/web/"}
+FLEET_UNIT = "pxe-fleet.service"
 
 
 def run(*args, timeout=5):
@@ -40,10 +42,7 @@ def units_status(units):
     return states
 
 
-def overview(config, actions, app_updates, fleet):
-    services = [*actions.values(), *app_updates.values()]
-    if fleet:
-        services.append("pxe-fleet.service")
+def overview(config, actions, app_updates, app_controls, services):
     units = units_status(services)
     try:
         result = run(sys.executable, str(CONFIG.with_name("controller.py")), "status", "--no-wait", timeout=30)
@@ -53,7 +52,7 @@ def overview(config, actions, app_updates, fleet):
         report, message = status_report(result)
     return {"hostname": config["hostname"], "report": report, "message": message,
             "app_links": app_links(config, report) if report else {},
-            "actions": actions, "app_updates": app_updates, "units": units}
+            "actions": actions, "app_updates": app_updates, "app_controls": app_controls, "units": units}
 
 
 def opencloud_url(name, generation):
@@ -150,14 +149,40 @@ def dispatch(request, config, fleet, settings=None):
         del actions["usb-scrub"]
     app_updates = {app["name"]: f"home-stack-update@{app['name']}.service"
                    for app in config["apps"] if app["enabled"]}
+    app_controls = {name: {verb: f"home-stack-app-{verb}@{name}.service" for verb in APP_CONTROL_ACTIONS}
+                    for name in app_updates}
+    if fleet:
+        app_controls[FLEET_UNIT] = dict.fromkeys(APP_CONTROL_ACTIONS, FLEET_UNIT)
+    controlled_units = dict.fromkeys(unit for controls in app_controls.values() for unit in controls.values())
+    services = [*actions.values(), *app_updates.values(), *controlled_units]
     if request == "status":
-        return 200, overview(config, actions, app_updates, fleet)
+        return 200, overview(config, actions, app_updates, app_controls, services)
     kind, _, key = request.partition(":")
     if kind == "diagnostic":
-        return diagnostic(key, [*actions.values(), *app_updates.values(), "health-checker.service"])
-    unit = {"action": actions, "app-update": app_updates}.get(kind, {}).get(key)
+        return diagnostic(key, [*services, "health-checker.service"])
+    command = "start"
+    name = key
+    if kind == "app-control":
+        verb, _, name = key.partition(":")
+        unit = app_controls.get(name, {}).get(verb)
+        if name == FLEET_UNIT:
+            command = verb  # Fleet is a systemd service. Other apps queue a controller job.
+    else:
+        unit = {"action": actions, "app-update": app_updates}.get(kind, {}).get(key)
     if unit:
-        result = run("systemctl", "--no-ask-password", "--no-block", "start", "--", unit)
+        if kind in ("app-control", "app-update"):
+            controls = set(app_controls[name].values())
+            jobs = controls | ({app_updates[name]} if name in app_updates else set())
+            states = units_status(sorted(jobs))
+            if any(state.get("Job", "0") not in ("", "0") or
+                   state.get("ActiveState") in ("activating", "deactivating", "reloading")
+                   for state in states.values()):
+                return 409, {"error": "An application action is already running."}
+            if kind == "app-control":
+                failed = sorted(job for job in controls if states.get(job, {}).get("ActiveState") == "failed")
+                if failed:
+                    run("systemctl", "--no-ask-password", "reset-failed", "--", *failed)
+        result = run("systemctl", "--no-ask-password", "--no-block", command, "--", unit)
         if result.returncode:
             return 503, {"error": (result.stderr.strip() or f"Could not queue {unit}.")[:2000]}
         return 202, {"unit": unit}
@@ -172,7 +197,13 @@ def main():
     try:
         config = json.loads(CONFIG.read_text())
         settings = json.loads(Path(sys.argv[1]).read_text())
-        status, body = dispatch(request[:-1].decode("ascii"), config, settings["fleet"], settings)
+        operation = request[:-1].decode("ascii")
+        if operation.startswith(("app-control:", "app-update:")):
+            with open("/run/home-stack-dashboard-apps.lock", "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                status, body = dispatch(operation, config, settings["fleet"], settings)
+        else:
+            status, body = dispatch(operation, config, settings["fleet"], settings)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         status, body = 503, {"error": "The appliance diagnostics command failed or timed out."}
     print(json.dumps({"status": status, "body": body}))

@@ -47,6 +47,9 @@ class RuntimeBundleTests(unittest.TestCase):
             service = (root / "etc/systemd/system/home-stack-update@.service").read_text()
             self.assertIn("Requires=home-stack-gateway-firewall.service", service)
             self.assertIn("controller.py update --app %i", service)
+            for action in ("start", "stop", "restart"):
+                control = (root / f"etc/systemd/system/home-stack-app-{action}@.service").read_text()
+                self.assertIn(f"controller.py {action} --app %i", control)
             self.assertEqual(json.loads((root / runtime_bundle.MARKER).read_text())["sha256"], digest)
 
     def test_archive_rejects_unverified_or_non_runtime_content(self):

@@ -9,8 +9,9 @@ let hasFleetDashboard = false;
 let needsEnrollmentCode = false;
 let gateway;
 let certificateTimer;
-let appUpdateTimer;
-const appUpdateRequests = new Set();
+let appStatusTimer;
+const appRequests = new Map();
+const fleetUnit = "pxe-fleet.service";
 const diagnosticButtons = [...byId("diagnostic-buttons").querySelectorAll("button")];
 const actions = {
   "reconcile": ["Reconcile apps", "Run the recovery and configuration checks now?"],
@@ -45,7 +46,7 @@ async function api(path, body) {
 
 function showSignIn(registered) {
   clearTimeout(certificateTimer);
-  clearTimeout(appUpdateTimer);
+  clearTimeout(appStatusTimer);
   gateway = null;
   byId("dashboard").hidden = true;
   byId("account").hidden = true;
@@ -54,7 +55,7 @@ function showSignIn(registered) {
     "service-routes", "target", "setup-code"]) byId(id).replaceChildren();
   byId("enrollment").hidden = registered || !needsEnrollmentCode;
   byId("code").value = "";
-  message("app-update-message");
+  message("app-message");
   message("maintenance-message");
   byId("auth-heading").textContent = registered ? "Sign in to Home Stack" : "Set up your passkey";
   byId("auth-description").textContent = registered
@@ -137,70 +138,107 @@ function badge(text, tone) {
 }
 
 function unitBusy(state) {
-  return Boolean(Number(state?.Job)) || ["active", "activating", "deactivating", "reloading"].includes(state?.ActiveState);
+  return Boolean(Number(state?.Job)) || ["activating", "deactivating", "reloading"].includes(state?.ActiveState);
 }
 
 function scheduleAppStatusRefresh() {
-  clearTimeout(appUpdateTimer);
-  appUpdateTimer = setTimeout(() => {
+  clearTimeout(appStatusTimer);
+  appStatusTimer = setTimeout(() => {
     if (refreshButton.disabled) scheduleAppStatusRefresh();
     else refresh({statusOnly: true});
   }, 4000);
 }
 
-async function requestAppUpdate(name, button) {
-  if (appUpdateRequests.has(name) ||
-      !window.confirm("Check for updates and install any available update for " + name + "? It may briefly go offline.")) return;
-  appUpdateRequests.add(name);
-  button.disabled = true;
+async function requestAppAction(name, label, action, button) {
+  if (appRequests.has(name)) return;
+  const confirmation = {
+    update: "Check for updates and install any available update for " + label + "? It may briefly go offline.",
+    stop: "Stop " + label + "? It will stay stopped until you start it or reboot Home Stack.",
+    restart: "Restart " + label + "? It may briefly go offline.",
+  }[action];
+  if (confirmation && !window.confirm(confirmation)) return;
+  appRequests.set(name, action);
+  const available = [...button.parentElement.querySelectorAll("button:not(:disabled)")];
+  available.forEach(control => { control.disabled = true; });
+  const text = button.textContent;
   button.textContent = "Queuing…";
-  message("app-update-message");
+  message("app-message");
   try {
-    await api("/api/app-update", {name});
+    await (action === "update" ? api("/api/app-update", {name}) : api("/api/app-control", {name, action}));
     button.textContent = "Queued…";
   } catch (error) {
-    button.disabled = false;
-    button.textContent = "Check for updates";
-    if (!byId("dashboard").hidden) message("app-update-message", name + " · " + error.message);
+    available.forEach(control => { control.disabled = false; });
+    button.textContent = text;
+    if (!byId("dashboard").hidden) message("app-message", label + " · " + error.message);
   } finally {
-    appUpdateRequests.delete(name);
+    appRequests.delete(name);
     if (!byId("dashboard").hidden) scheduleAppStatusRefresh();
   }
 }
 
-function appEntry(name, app, url, unit) {
+function appEntry(name, app, url, controlUnits, updateUnit, units) {
+  const fleet = name === fleetUnit;
+  const label = fleet ? "PXE Fleet" : name;
+  const fleetState = fleet ? units[fleetUnit] : null;
+  const checking = updateUnit && (unitBusy(units[updateUnit]) || appRequests.get(name) === "update");
+  const controlling = Object.values(controlUnits).some(unit => unitBusy(units[unit])) ||
+    (appRequests.has(name) && appRequests.get(name) !== "update");
+  const running = fleet ? fleetState?.ActiveState === "active" : app?.healthy;
+  const stopped = fleet ? fleetState?.ActiveState === "inactive" : app?.stopped;
+  const failedControls = Object.values(controlUnits).some(unit => units[unit]?.ActiveState === "failed");
   const row = element("article", undefined, "entry");
   const heading = element("div", undefined, "app-heading");
   const title = element("div");
-  const state = !app ? ["Health unavailable", ""] : app.healthy ? ["Healthy", "good"]
-    : app.active ? ["Unhealthy", "attention"] : ["No active deployment", "attention"];
-  title.append(element("h3", name), badge(...state));
+  let state = ["Health unavailable", ""];
+  if (controlling) state = ["Changing service state…", ""];
+  else if (stopped && !failedControls) state = ["Stopped", ""];
+  else if (running) state = fleet ? ["Controller running", "good"] : ["Healthy", "good"];
+  else if (failedControls) state = ["Service action failed", "attention"];
+  else if (app) state = app.active ? ["Unhealthy", "attention"] : ["No active deployment", "attention"];
+  title.append(element("h3", label), badge(...state));
   const controls = element("div", undefined, "button-row");
   heading.append(title, controls);
   row.append(heading);
   if (url) {
-    const link = element("a", "Open");
+    const link = element("a", fleet ? "Open client dashboard" : "Open");
     link.href = url;
-    link.target = "_blank";
-    link.rel = "noopener noreferrer";
-    link.setAttribute("aria-label", "Open " + name + " in a new tab");
+    if (!fleet) {
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.setAttribute("aria-label", "Open " + label + " in a new tab");
+    }
     controls.append(link);
   }
-  const checking = unitBusy(unit) || appUpdateRequests.has(name);
-  const button = element("button", checking ? "Checking for updates…" : "Check for updates");
-  button.type = "button";
-  button.setAttribute("aria-label", "Check for updates for " + name);
-  button.disabled = checking || unit?.LoadState !== "loaded";
-  button.addEventListener("click", () => requestAppUpdate(name, button));
-  controls.append(button);
-  if (!checking) {
+  const lifecycle = element("div", undefined, "button-row details");
+  row.append(lifecycle);
+  for (const [action, text] of Object.entries({start: "Start", stop: "Stop", restart: "Restart"})) {
+    const button = element("button", text);
+    button.type = "button";
+    button.setAttribute("aria-label", text + " " + label);
+    button.disabled = checking || controlling || units[controlUnits[action]]?.LoadState !== "loaded" ||
+      (action === "start" && running) || (action === "stop" && stopped && !failedControls);
+    button.addEventListener("click", () => requestAppAction(name, label, action, button));
+    lifecycle.append(button);
+  }
+  if (failedControls && !controlling) {
+    row.append(element("p", "A service action failed. See Maintenance journal.", "details attention"));
+  }
+  if (updateUnit) {
+    const button = element("button", checking ? "Checking for updates…" : "Check for updates");
+    button.type = "button";
+    button.setAttribute("aria-label", "Check for updates for " + label);
+    button.disabled = stopped || controlling || checking || units[updateUnit]?.LoadState !== "loaded";
+    button.addEventListener("click", () => requestAppAction(name, label, "update", button));
+    lifecycle.append(button);
+  }
+  if (updateUnit && !checking) {
     const last = app?.last_update;
     const result = {"updated": "Updated", "up-to-date": "Up to date", "failed": "Update check failed"}[last?.result];
     if (result) {
       const time = new Date(last.time * 1000).toLocaleString();
       row.append(element("p", result + " · " + time, last.result === "failed" ? "details attention" : "details"));
     }
-    if (unit?.ActiveState === "failed" && last?.result !== "failed") {
+    if (units[updateUnit]?.ActiveState === "failed" && last?.result !== "failed") {
       row.append(element("p", "Last manual update job failed. See Maintenance journal.", "details attention"));
     }
   }
@@ -228,27 +266,29 @@ function reportedEntry([name, status]) {
 }
 
 function renderStatus(status) {
-  const {report, units, app_links: links, app_updates: appUpdates} = status;
+  const {report, units, app_links: links, app_updates: appUpdates, app_controls: appControls} = status;
   byId("hostname").textContent = status.hostname;
   byId("last-checked").textContent = "Checked at " + new Date().toLocaleTimeString();
   message("overview-message", status.message);
-  const apps = Object.entries(appUpdates);
-  list("applications", apps.map(([name, unit]) => appEntry(name, report?.apps?.[name], links[name], units[unit])),
+  const apps = Object.entries(appControls);
+  const appLink = name => name === fleetUnit ? (hasFleetDashboard ? "/fleet/" : null) : links[name];
+  list("applications", apps.map(([name, controls]) =>
+    appEntry(name, report?.apps?.[name], appLink(name), controls, appUpdates[name], units)),
     "No applications configured.");
-  if (apps.some(([, unit]) => unitBusy(units[unit]))) scheduleAppStatusRefresh();
+  if (apps.some(([name, controls]) =>
+    [appUpdates[name], ...Object.values(controls)].some(unit => unitBusy(units[unit])))) scheduleAppStatusRefresh();
   list("faults", Object.entries(report?.faults || {}).map(reportedEntry),
     report ? "No recorded faults." : "Fault status unavailable.");
   list("storage", Object.entries(report?.storage || {}).map(reportedEntry),
     report ? "No bulk pools configured." : "Storage status unavailable.");
   const rows = Object.entries(status.actions);
-  if (units["pxe-fleet.service"]) rows.push(["fleet", "pxe-fleet.service"]);
   list("maintenance", rows.map(([key, unit]) => serviceEntry(key, unit, units[unit])), "No maintenance services found.");
 }
 
 function serviceEntry(key, unit, state) {
   const row = element("div", undefined, "entry service-row");
   const text = element("div");
-  const [label, confirmation] = actions[key] || ["PXE Fleet"];
+  const [label, confirmation] = actions[key];
   const active = state?.ActiveState;
   let summary = "Status unavailable";
   if (state?.LoadState === "loaded") {
@@ -257,11 +297,6 @@ function serviceEntry(key, unit, state) {
   const busy = unitBusy(state);
   text.append(element("h3", label), badge(summary, active === "failed" ? "attention" : busy ? "good" : ""));
   row.append(text);
-  if (key === "fleet" && hasFleetDashboard) {
-    const link = element("a", "Open client dashboard");
-    link.href = "/fleet/";
-    row.append(link);
-  }
   if (confirmation) {
     const button = element("button", "Run");
     button.type = "button";
@@ -482,7 +517,7 @@ for (const action of ["test", "request"]) {
 
 async function refresh({statusOnly = false} = {}) {
   if (refreshButton.disabled) return;
-  clearTimeout(appUpdateTimer);
+  clearTimeout(appStatusTimer);
   refreshButton.disabled = true;
   refreshButton.textContent = "Checking…";
   try {

@@ -151,8 +151,9 @@ class DashboardOperationTests(unittest.TestCase):
         run.assert_called_once_with("systemctl", "--no-ask-password", "--no-block", "start", "--",
                                     "home-stack-update.service")
 
+    @patch("runtime.dashboard_ops.units_status", return_value={})
     @patch("runtime.dashboard_ops.run")
-    def test_manual_updates_only_queue_enabled_apps_by_exact_name(self, run):
+    def test_manual_updates_only_queue_enabled_apps_by_exact_name(self, run, units):
         run.return_value = subprocess.CompletedProcess([], 0)
         name = "media-" + "a" * 34
         config = {"storage": {}, "apps": [{"name": name, "enabled": True, "auto_update": False},
@@ -163,6 +164,25 @@ class DashboardOperationTests(unittest.TestCase):
         unit = f"home-stack-update@{name}.service"
         self.assertEqual(dispatch("app-update:" + name, config, False), (202, {"unit": unit}))
         run.assert_called_once_with("systemctl", "--no-ask-password", "--no-block", "start", "--", unit)
+
+    @patch("runtime.dashboard_ops.units_status", return_value={})
+    @patch("runtime.dashboard_ops.run")
+    def test_service_controls_queue_only_enabled_apps_and_target_fleet_directly(self, run, units):
+        run.return_value = subprocess.CompletedProcess([], 0)
+        config = {"storage": {}, "apps": [{"name": "pxe-fleet", "enabled": True},
+                                          {"name": "disabled", "enabled": False}]}
+        for request in ("start:disabled", "enable:pxe-fleet", "restart:sshd.service", "restart:pxe-fleet.service"):
+            self.assertEqual(dispatch("app-control:" + request, config, False)[0], 404)
+        run.assert_not_called()
+        for action in ("start", "stop", "restart"):
+            for name, verb, unit in (("pxe-fleet", "start", f"home-stack-app-{action}@pxe-fleet.service"),
+                                     ("pxe-fleet.service", action, "pxe-fleet.service")):
+                self.assertEqual(dispatch(f"app-control:{action}:{name}", config, True), (202, {"unit": unit}))
+                run.assert_called_with("systemctl", "--no-ask-password", "--no-block", verb, "--", unit)
+        run.reset_mock()
+        units.return_value = {"home-stack-app-stop@pxe-fleet.service": {"Job": "12", "ActiveState": "inactive"}}
+        self.assertEqual(dispatch("app-control:start:pxe-fleet", config, True)[0], 409)
+        run.assert_not_called()
 
 
 @unittest.skipUnless(find_spec("fido2"), "requires the dashboard's FIDO2 dependency")

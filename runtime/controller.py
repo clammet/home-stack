@@ -36,6 +36,8 @@ else:
 
 ROOT = Path("/var/lib/home-stack")
 CONFIG = Path("/etc/home-stack/config.json")
+STOPPED_APPS = Path("/run/home-stack-stopped")
+APP_CONTROL_ACTIONS = ("start", "stop", "restart")
 CANARY = "home-stack-health.test"
 CANARY_IP = "192.0.2.1"
 TRANSMISSION_MEDIA_PATH = "/media/transmission"
@@ -261,7 +263,8 @@ class App:
                     and mounts_match(info, mounts))
 
     def stop(self):
-        if self.inspect():
+        info = self.inspect()
+        if info and info["State"]["Running"]:
             command("podman", "stop", "--time", "60", self.name, timeout=90)
 
     def remove(self):
@@ -1174,7 +1177,7 @@ def update_gateway_dns(config, root):
                 staged.unlink(missing_ok=True)
 
 
-def operate(config, action, root=ROOT, *, app_name=None):
+def operate(config, action, root=ROOT, *, app_name=None, stopped_dir=STOPPED_APPS):
     enabled = [a for a in config["apps"] if a["enabled"]]
     if app_name is not None:
         enabled = [a for a in enabled if a["name"] == app_name]
@@ -1189,20 +1192,32 @@ def operate(config, action, root=ROOT, *, app_name=None):
     apps.sort(key=lambda app: isinstance(app, JellyfinApp) and bool(app.app["settings"].get("transmission")),
               reverse=action == "stop")
     status = Status(config, root)
-    if action == "stop":
+    if action == "stop" and app_name is None:
         for app in apps:
             app.stop()
         return 0
-    manage = action in ("reconcile", "update")
+    if app_name is not None and action in APP_CONTROL_ACTIONS:
+        marker = stopped_dir / app_name
+        if action == "stop":
+            stopped_dir.mkdir(mode=0o700, exist_ok=True)
+            marker.touch()
+        else:
+            marker.unlink(missing_ok=True)
+    stopped = {app for app in apps if (stopped_dir / app.app["name"]).exists()}
+    if action == "update" and app_name is not None and stopped:
+        print(f"Start {app_name} before checking for updates.", file=sys.stderr)
+        return 1
+    active_apps = [app for app in apps if app not in stopped]
+    manage = action in ("reconcile", "update", "start", "restart")
     dns_failed = False
-    if manage and "gateway_dns_names" in config and any(app.app["kind"] == "pihole" for app in apps):
+    if manage and "gateway_dns_names" in config and any(app.app["kind"] == "pihole" for app in active_apps):
         try:
             update_gateway_dns(config, root)
             status.record("gateway:dns")
         except OSError:
             dns_failed = True
             status.record("gateway:dns", "Unable to update Pi-hole's gateway host records")
-    for pool in storage.identities:
+    for pool in (() if action == "stop" else storage.identities):
         if app_name is not None and pool not in apps[0].storage_pools():
             continue
         try:
@@ -1212,15 +1227,15 @@ def operate(config, action, root=ROOT, *, app_name=None):
         if manage:
             status.record("storage:" + pool, storage.errors.get(pool))
     unavailable = {}
-    if not manage:
-        for app in apps:
+    if action in ("check", "status", "os-update"):
+        for app in active_apps:
             try:
                 app.check_storage()
             except StorageUnavailable as error:
                 unavailable[app] = str(error)
     if action == "check":
         # A missing bulk device is a storage fault, independent of the OS snapshot.
-        candidates = [app for app in apps if app not in unavailable and app.state["active"]]
+        candidates = [app for app in active_apps if app not in unavailable and app.state["active"]]
         unhealthy = {app: problem for app in candidates if (problem := app.boot_health_problem())}
         # Let a transient service or container probe settle before rolling back the OS.
         for delay in (5, 5, 10, 20, 30):
@@ -1242,7 +1257,8 @@ def operate(config, action, root=ROOT, *, app_name=None):
         for app in apps:
             setup = app.root / "setup.json"
             report["apps"][app.app["name"]] = {
-                "healthy": app not in unavailable and app.healthy(),
+                "healthy": app not in stopped and app not in unavailable and app.healthy(),
+                "stopped": app in stopped,
                 "active": app.state["active"], "pending": app.state["pending"],
                 "setup": json.loads(setup.read_text()) if setup.exists() else None,
                 "last_update": status.state.get("updates", {}).get(app.app["name"]),
@@ -1250,7 +1266,7 @@ def operate(config, action, root=ROOT, *, app_name=None):
         print(json.dumps(report, indent=2))
         return int(bool(status.state["faults"] or storage.errors or unavailable))
     if action == "os-update":
-        if any(a not in unavailable and (not a.state["active"] or not a.healthy()) for a in apps):
+        if any(a not in unavailable and (not a.state["active"] or not a.healthy()) for a in active_apps):
             status.record("os", "OS update deferred: applications are unhealthy or not initialized")
             status.flush()
             return 1
@@ -1270,6 +1286,10 @@ def operate(config, action, root=ROOT, *, app_name=None):
         updating = action == "update" and (app_name is not None or app.app["auto_update"])
         update_result = "failed"
         try:
+            if app in stopped:
+                app.stop()
+                status.record(name + ":runtime")
+                continue
             app.check_storage()
             # Updating one application must not prevent recovery of another.
             if updating:
@@ -1278,6 +1298,8 @@ def operate(config, action, root=ROOT, *, app_name=None):
                 update_result = "up-to-date" if app.state["active"] == active else "updated"
                 status.record(name + ":update")
             else:
+                if action == "restart":
+                    app.stop()
                 app.reconcile()
             status.record(name + ":runtime")
             try:
@@ -1310,12 +1332,14 @@ def operate(config, action, root=ROOT, *, app_name=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("reconcile", "update", "check", "stop", "status", "os-update"))
-    parser.add_argument("--app", help="Update only this enabled application, regardless of its schedule")
+    parser.add_argument("action", choices=("reconcile", "update", "check", "status", "os-update", *APP_CONTROL_ACTIONS))
+    parser.add_argument("--app", help="Target one enabled application for a lifecycle action or manual update")
     parser.add_argument("--no-wait", action="store_true", help="Return immediately if maintenance holds the status lock")
     args = parser.parse_args()
-    if args.app is not None and args.action != "update":
-        parser.error("--app is only available for update")
+    if args.app is not None and args.action not in ("update", *APP_CONTROL_ACTIONS):
+        parser.error("--app is only available for update, start, stop, and restart")
+    if args.app is None and args.action in ("start", "restart"):
+        parser.error("start and restart require --app")
     if args.no_wait and args.action != "status":
         parser.error("--no-wait is only available for status")
     os.umask(0o077)

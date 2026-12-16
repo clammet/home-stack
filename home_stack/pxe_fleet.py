@@ -91,7 +91,7 @@ def fleet_quadlet(fleet):
                        "Environment=PXE_FLEET_DASHBOARD_SOCKET=/run/pxe-fleet-dashboard/dashboard.sock\n"
                        if dashboard else "")
     runtime_settings = ("RuntimeDirectory=pxe-fleet-dashboard\n"
-                        f"ExecStartPre=/usr/bin/install -d -m 2750 -g home-stack-dashboard {socket_dir}\n"
+                        "RuntimeDirectoryMode=2750\nGroup=home-stack-dashboard\n"
                         if dashboard else "")
     return f"""[Unit]
 Description=Raspberry Pi PXE Fleet

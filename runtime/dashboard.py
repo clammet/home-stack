@@ -295,11 +295,18 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, auth.settings, [("Content-Disposition", 'attachment; filename="dashboard-auth.json"')])
         elif self.command == "GET" and path == "/api/status":
             self.operation("status")
-        elif self.command == "POST" and path == "/api/app-update":
+        elif self.command == "POST" and path in ("/api/app-update", "/api/app-control"):
             name = data.get("name")
-            if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,39}", name):
+            fleet = path == "/api/app-control" and name == "pxe-fleet.service"
+            if not fleet and (not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,39}", name)):
                 raise RequestError(400, "Invalid application name.")
-            self.operation("app-update:" + name)
+            if path == "/api/app-update":
+                self.operation("app-update:" + name)
+            else:
+                action = data.get("action")
+                if action not in ("start", "stop", "restart"):
+                    raise RequestError(400, "Invalid application action.")
+                self.operation(f"app-control:{action}:{name}")
         elif self.command == "POST" and path in ("/api/diagnostic", "/api/action"):
             key = data.get("name")
             if not isinstance(key, str) or not key.isascii() or not key.replace("-", "").isalnum() or len(key) > 32:

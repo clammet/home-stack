@@ -50,7 +50,7 @@ Both GitHub publishing workflows are disabled by default.
 ## Client dashboard access
 
 When Home Stack's own dashboard is enabled, sign in with your usual passkey
-and choose **Open client dashboard** in the **PXE Fleet** row. You can also
+and choose **Open client dashboard** in the **PXE Fleet** row under **Applications**. You can also
 bookmark `/fleet/` on the same Home Stack dashboard address. Both monitoring
 and editing require the signed-in Home Stack session.
 
@@ -79,7 +79,7 @@ enabled. Complete those fields in the private Home Stack configuration and apply
 the resulting configuration and thermostat seed before commissioning the client.
 
 The client dashboard saves changes to the appliance's generated Fleet config.
-Restart `pxe-fleet.service` to apply them. Carry the changes back to the private
+Choose **Restart** in the **PXE Fleet** row on Home Stack to apply them. Carry the changes back to the private
 `config.json` before reprovisioning, which regenerates the installed config.
 
 ## Commission the deployment
