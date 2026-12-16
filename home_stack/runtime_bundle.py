@@ -28,6 +28,27 @@ BLUETOOTH_DROP_IN = Path("etc/systemd/system/home-stack.service.d/80-bluetooth.c
 BLUETOOTH_UNIT = "units/" + BLUETOOTH_DROP_IN.name
 # Home Assistant checks the adapter during startup, so start BlueZ before the container.
 BLUETOOTH_ORDERING = "[Unit]\nWants=bluetooth.service\nAfter=bluetooth.service\n"
+FLEET_LOADER = Path("etc/home-stack/pxe-fleet-load-image.sh")
+EARLY_FLEET_LOADER = Path("etc/pxe-fleet/load-image.sh")
+FLEET_MODULE = "fleet_update.py"
+FLEET_UPDATE_UNIT = "home-stack-fleet-update.service"
+FLEET_UPDATE_SERVICE = """[Unit]
+Description=Check for PXE Fleet controller updates
+Wants=network-online.target
+After=network-online.target health-checker.service
+
+[Service]
+Type=oneshot
+ExecStart=python3 -B %E/home-stack/fleet_update.py check
+TimeoutStartSec=5h
+UMask=0077
+"""
+FLEET_PREPARE = 'python3 -B "$(dirname "$0")/fleet_update.py" prepare "$1"'
+EARLY_FLEET_PREPARE = ('python3 -B "$(dirname "$0")/../home-stack/fleet_update.py" '
+                       'prepare "$(dirname "$0")/fleet.yaml"')
+LEGACY_FLEET_PULL = re.compile(
+    r'^config_file=(?:"\$1"\nvalidate_candidate\(\) \{\n|"\$\(dirname "\$0"\)/fleet\.yaml"\nif candidate=).*?^fi\n',
+    re.M | re.S)
 UPDATE_SERVICE = """[Unit]
 Description=Install a Home Stack runtime release
 Wants=network-online.target
@@ -53,7 +74,7 @@ CONTROLLER_ACTIONS = {
     **APP_CONTROL_UNITS,
 }
 CORE = {name: (Path("etc/home-stack") / name, 0o644)
-        for name in ("applications.py", "controller.py", "ha_setup.py", "images.py", "storage.py", "web.py")}
+        for name in ("applications.py", "controller.py", FLEET_MODULE, "ha_setup.py", "images.py", "storage.py", "web.py")}
 DASHBOARD = {name: (Path("etc/home-stack-dashboard") / name, 0o644)
              for name in ("dashboard.py", "dashboard_config.py", "dashboard_ui/index.html",
                           "dashboard_ui/dashboard.js", "dashboard_ui/dashboard.css", "dashboard_ui/ui.js",
@@ -104,6 +125,7 @@ def make_bundle(tag, output):
     files[INSTALLER] = Path(__file__).read_bytes()
     files[f"units/{UPDATE_UNIT}"] = UPDATE_SERVICE.encode()
     files[BLUETOOTH_UNIT] = BLUETOOTH_ORDERING.encode()
+    files[f"units/{FLEET_UPDATE_UNIT}"] = FLEET_UPDATE_SERVICE.encode()
     for variant in ("default", "gateway"):
         files.update({f"units/{variant}/{name}": unit.encode()
                       for name, unit in controller_units(variant == "gateway").items()})
@@ -139,7 +161,7 @@ def archive_files(bundle, digest):
 
 def read_bundle(bundle, tag, digest):
     version(tag)
-    expected = {f"runtime/{name}" for name in {*CORE, *DASHBOARD, *PROXY, *JELLYFIN}}
+    expected = {f"runtime/{name}" for name in {*CORE, *DASHBOARD, *PROXY, *JELLYFIN} - {FLEET_MODULE}}
     for variant in ("default", "gateway"):
         expected.update(f"units/{variant}/{name}" for name in CONTROLLER_ACTIONS if name not in APP_CONTROL_UNITS)
     control_units = {f"units/{variant}/{name}" for variant in ("default", "gateway") for name in APP_CONTROL_UNITS}
@@ -150,8 +172,9 @@ def read_bundle(bundle, tag, digest):
     additions = {"runtime/applications.py", "runtime/dashboard_apps.py",
                  *(f"runtime/dashboard_ui/{name}" for name in
                    ("ui.js", "apps.js", "access.js", "lucide.svg", "inter.woff2", "licenses.txt"))}
-    latest = updatable | {BLUETOOTH_UNIT}
-    manifests = (latest, updatable, updatable - additions, current - additions, expected - additions)
+    bluetooth = updatable | {BLUETOOTH_UNIT}
+    latest = bluetooth | {f"runtime/{FLEET_MODULE}", f"units/{FLEET_UPDATE_UNIT}"}
+    manifests = (latest, bluetooth, updatable, updatable - additions, current - additions, expected - additions)
     files = archive_files(bundle, digest)
     for name in files.keys() - latest:
         raise ValueError(f"Unexpected runtime archive entry {name!r}")
@@ -193,6 +216,22 @@ def replace_file(path, data, mode):
             temporary.unlink(missing_ok=True)
 
 
+def migrate_fleet_loader(path, prepare=FLEET_PREPARE):
+    if not path.is_file():
+        return False
+    loader = path.read_text()
+    if not re.search(r"^reference=.+$", loader, re.M):
+        return False
+    if prepare not in loader:
+        legacy = LEGACY_FLEET_PULL.search(loader)
+        if legacy is None:
+            raise ValueError("The installed PXE Fleet loader has an unrecognized registry pull block")
+        recovery = " --dashboard-recovery" if "0|78)" in legacy[0] else ""
+        migrated = loader[:legacy.start()] + prepare + recovery + "\n" + loader[legacy.end():]
+        replace_file(path, migrated.encode(), 0o700)
+    return True
+
+
 def install_bundle(bundle, tag, digest, root):
     files = read_bundle(bundle, tag, digest)
     config = json.loads((root / CONFIG).read_text())
@@ -226,9 +265,18 @@ def install_bundle(bundle, tag, digest, root):
             replace_file(root / "etc/systemd/system" / name, files[unit], 0o644)
     if BLUETOOTH_UNIT in files and any(app["enabled"] and app["kind"] == "homeassistant" for app in config["apps"]):
         replace_file(root / BLUETOOTH_DROP_IN, files[BLUETOOTH_UNIT], 0o644)
+    fleet_unit = f"units/{FLEET_UPDATE_UNIT}"
+    if fleet_unit in files:
+        loader = root / FLEET_LOADER
+        registry_fleet = (migrate_fleet_loader(loader) if loader.is_file() else
+                          migrate_fleet_loader(root / EARLY_FLEET_LOADER, EARLY_FLEET_PREPARE))
+        if registry_fleet:
+            replace_file(root / "etc/systemd/system" / FLEET_UPDATE_UNIT, files[fleet_unit], 0o644)
     if settings is not None and INSTALLER in files:
         replace_file(root / "etc/systemd/system" / UPDATE_UNIT, files[f"units/{UPDATE_UNIT}"], 0o644)
     modules = "import controller, ha_setup"
+    if fleet_unit in files:
+        modules += ", fleet_update"
     if settings is not None:
         modules += ", dashboard_ops"
         if INSTALLER in files:

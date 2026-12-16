@@ -10,7 +10,7 @@ from home_stack.build import bundle_pxe_fleet, check_pxe_fleet_image
 from home_stack.config import load
 from home_stack.provision import render
 from home_stack.pxe_fleet import (FLEET_ARCHIVE, FLEET_CONTROLLER_IMAGE, FLEET_IMAGE, LOAD_IMAGE,
-                                  THERMOSTAT_RELEASE_ASSET, THERMOSTAT_RELEASE_URL, fleet_ports, load_image_script)
+                                  THERMOSTAT_RELEASE_ASSET, THERMOSTAT_RELEASE_URL, fleet_ports)
 
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples/configuration/pxe-fleet.example.json"
@@ -69,23 +69,20 @@ class PXEFleetTests(unittest.TestCase):
             state = root / "state"
             state.mkdir()
             commands = {
+                "python3": '#!/bin/sh\n[ "$1" = -B ] && [ "$3" = prepare ] && [ -f "$4" ]\n',
                 "timeout": '#!/bin/sh\nshift\nexec "$@"\n',
                 "mv": '#!/bin/sh\nset -eu\n[ "$1" = -T ]\nshift\nexec /bin/mv "$@"\n',
                 "podman": """#!/bin/sh
 set -eu
 case "$1:$2" in
-    pull:--quiet) printf '%s\\n' candidate ;;
-    image:inspect) printf '%s\\n' linux/arm64 ;;
     run:--rm)
         cat > /dev/null
         case "$3" in
-            --network=none) [ "$9" = fleet.server ] ;;
             --network=host) [ "$9" = fleet.server ] && [ "${12}" = --resolve-server-ip ] &&
                             printf '%s\\n' "$TEST_FLEET_IP" ;;
             *) exit 1 ;;
         esac
         ;;
-    tag:candidate) exit 0 ;;
     *) exit 1 ;;
 esac
 """,
@@ -110,6 +107,7 @@ esac
             ('pxe_fleet.config.control_port=1883', "Conflicting host port"),
             ('pxe_fleet.dashboard=true', "needs the Home Stack dashboard"),
             ('pxe_fleet.dashboard="lan"', "must be true or false"),
+            ('pxe_fleet.auto_update="daily"', "must be a boolean"),
             ('pxe_fleet.thermostat.mqtt_username="unknown"', "enabled Mosquitto"),
             ('pxe_fleet.config.clients=[{"serial":"1234abcd","ip":"192.0.2.22",'
              '"hostname":"other","model":"pi4"}]', "serial suffixes"),
@@ -167,53 +165,6 @@ esac
                 self.assertEqual(copy_sources[0], "docker://" + FLEET_CONTROLLER_IMAGE)
                 self.assertEqual(copy_sources[1:], [] if available else [f"docker-archive:{source.resolve()}"])
                 self.assertEqual("upstream_reference" in metadata, available)
-
-    def test_startup_uses_latest_only_after_validating_the_image(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            script = root / "load-image.sh"
-            (root / "fleet.yaml").write_text("test fleet config\n")
-            timeout = root / "timeout"
-            timeout.write_text('#!/bin/sh\nshift\nexec "$@"\n')
-            timeout.chmod(0o700)
-            podman = root / "podman"
-            podman.write_text("""#!/bin/sh
-set -eu
-case "$1:$2" in
-    pull:--quiet)
-        [ "$5" = linux/arm64 ]
-        [ "$6" = ghcr.io/clammet/pxe-fleet:latest ]
-        touch "$STATE_DIRECTORY/pulled"
-        if [ "$CASE" = offline ]; then exit 1; fi
-        printf '%s\n' candidate
-        ;;
-    image:inspect) printf '%s\n' linux/arm64 ;;
-    run:--rm)
-        test "$(cat)" = 'test fleet config'
-        case "$CASE" in
-            healthy) exit 0 ;;
-            config-error) exit 78 ;;
-            *) exit 1 ;;
-        esac
-        ;;
-    tag:candidate) touch "$STATE_DIRECTORY/promoted" ;;
-    image:exists) test -f "$STATE_DIRECTORY/bundled" ;;
-    *) exit 1 ;;
-esac
-""")
-            podman.chmod(0o700)
-            (root / "bundled").touch()
-            env = dict(os.environ, STATE_DIRECTORY=tmp, PATH=tmp + os.pathsep + os.environ["PATH"])
-            for dashboard in (False, True):
-                script.write_text(load_image_script(FLEET_CONTROLLER_IMAGE, dashboard=dashboard))
-                for case in ("offline", "invalid", "config-error", "healthy"):
-                    with self.subTest(case=case, dashboard=dashboard):
-                        subprocess.run(["sh", script, root / "fleet.yaml"], env={**env, "CASE": case},
-                                       check=True, capture_output=True)
-                        self.assertTrue((root / "pulled").exists())
-                        self.assertEqual((root / "promoted").exists(), case == "healthy" or (dashboard and case == "config-error"))
-                        (root / "pulled").unlink()
-                        (root / "promoted").unlink(missing_ok=True)
 
     def test_fleet_dashboard_uses_private_socket_only_with_home_stack_dashboard(self):
         for dashboard_enabled, fleet_enabled in ((False, False), (True, False), (True, True)):

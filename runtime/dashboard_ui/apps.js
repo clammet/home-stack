@@ -44,7 +44,9 @@ export function applications(ctx) {
   const {status: s, session} = ctx;
   return Object.entries(s.app_controls).map(([name, controls]) => {
     const isFleet = name === fleet;
-    const info = isFleet ? {kind: "fleet", image: s.fleet_image, network: "host"} : s.applications[name];
+    const info = isFleet ? {name, kind: "fleet", image: s.fleet_image, network: "host", auto_update: s.fleet_auto_update,
+      revision: s.fleet_auto_update ? "enabled" : "disabled", editable: ["auto_update"]} :
+      s.applications[name];
     const [label, glyph, color] = presets.get(info.kind) || [name, "box", "blue"];
     const report = s.report?.apps[name];
     const unit = s.units[fleet];
@@ -52,17 +54,17 @@ export function applications(ctx) {
     const stopped = isFleet ? unit?.ActiveState === "inactive" : report?.stopped;
     const healthy = isFleet ? unit?.ActiveState === "active" : report?.healthy;
     const failed = Object.values(controls).some(id => s.units[id]?.ActiveState === "failed");
-    const pending = ctx.requests.get(name) || (busy(s.units[update]) && !isFleet ? "update" :
+    const pending = ctx.requests.get(name) || (busy(s.units[update]) ? "update" :
       Object.keys(controls).find(key => busy(s.units[controls[key]])));
     const [state, tone] = pending ? [pending === "update" ? "Updating" : "Working", "info"] :
       failed ? ["Action failed", "bad"] : stopped ? ["Stopped", ""] :
       healthy ? ["Healthy", "good"] : report ? [report.active ? "Unhealthy" : "Undeployed", "bad"] : ["Unknown", ""];
     const href = isFleet ? (session.fleet_dashboard && healthy ? "/fleet/" : null) :
       Object.hasOwn(s.app_links, name) ? s.app_links[name] : null;
-    const last = report?.last_update;
-    const lastFailed = !isFleet && s.units[update]?.ActiveState === "failed";
-    const outcome = isFleet ? (update ? "On restart" : "Local image") :
-      lastFailed ? "Check failed" : results[last?.result] || (report ? "Not checked" : "Unavailable");
+    const last = isFleet ? s.report?.fleet_last_update : report?.last_update;
+    const lastFailed = s.units[update]?.ActiveState === "failed";
+    const outcome = isFleet && !update ? "Local image" : lastFailed ? "Check failed" :
+      results[last?.result] || ((isFleet ? s.report : report) ? "Not checked" : "Unavailable");
     const needsAttention = tone === "bad" || outcome === "Check failed" || report?.setup?.status === "error" ||
       Object.keys(s.report?.faults || {}).some(key => key.startsWith(name + ":"));
     return {name, isFleet, label, glyph, color, info, report, href, healthy, stopped, state, tone, last, outcome,
@@ -77,15 +79,14 @@ function identity(app) {
 }
 
 async function runAction(ctx, app, action) {
-  const {name, label, isFleet} = app;
+  const {name, label} = app;
   const message = {
-    update: isFleet ? "Fleet checks and validates its configured image on restart. This interrupts the client dashboard. If the pull fails, Fleet can use the local image." :
-      "Home Stack will pull the configured images and install any changes. The application may briefly go offline.",
-    restart: "The application will briefly go offline." + (isFleet ? " Fleet also checks its configured image on startup." : ""),
+    update: "Home Stack will pull the configured images and install any changes. The application may briefly go offline.",
+    restart: "The application will briefly go offline.",
     stop: "The application will stay stopped until you start it or reboot Home Stack.",
   }[action];
   if (message && !await confirmAction(verbs[action] + " · " + label, message,
-    action === "update" ? (isFleet ? "Restart and check" : "Check and install") : verbs[action], action === "stop")) return;
+    action === "update" ? "Check and install" : verbs[action], action === "stop")) return;
   if (ctx.requests.has(name) || !ctx.active()) return;
   ctx.requests.set(name, action);
   ctx.render();
@@ -107,7 +108,7 @@ function controls(ctx, app, full = false, close) {
     const available = ctx.status.units[app.units[action]]?.LoadState === "loaded";
     const reason = action === "update" && app.isFleet && !app.units.update ? "Fleet uses a local image" :
       !available ? "Service unavailable" : app.pending ? "An action is running" :
-      action === "update" && app.stopped ? "Start the application first" :
+      action === "update" && (app.stopped || (app.isFleet && !app.healthy)) ? "Start the application first" :
       action === "start" && app.healthy ? "Already running" : action === "stop" && app.stopped && !app.failed ? "Already stopped" : "";
     const title = verbs[action] + " · " + app.label;
     return btn(full ? verbs[action] : null, glyphs[action], () => {
@@ -115,7 +116,7 @@ function controls(ctx, app, full = false, close) {
       runAction(ctx, app, action);
     }, (full ? "" : "icon-btn ") + action, {disabled: !!reason, title: reason || title, "aria-label": title});
   }));
-  if (!full) group.append(tool("Manage " + app.label, "settings", () => manage(ctx, app, !app.isFleet)));
+  if (!full) group.append(tool("Manage " + app.label, "settings", () => manage(ctx, app, !app.isFleet || !!app.units.update)));
   return group;
 }
 
@@ -179,10 +180,8 @@ function overview(ctx, app, close) {
       info.data_path && detail("Data mount", info.data_path), info.bulk_pool && detail("Bulk storage", info.bulk_pool.toUpperCase()),
       info.media && Object.entries(info.media).filter(([, dir]) => dir).map(([pool, dir]) => detail(pool.toUpperCase() + " library", dir)),
       info.transmission && detail("Downloads", info.transmission),
-      !app.isFleet && detail("Auto-update", info.auto_update ? "Enabled" : "Disabled"),
+      (!app.isFleet || info.image) && detail("Auto-update", info.auto_update ? "Enabled" : "Disabled"),
       detail("Update check", [app.outcome, app.last && date(app.last.time)].filter(Boolean).join(" · "))),
-    app.isFleet && hint(info.image ? "Fleet validates its controller image during service startup. It can fall back to the local image." :
-      "Fleet was provisioned with a local controller image. No registry is configured."),
     report?.setup && setupProgress(report.setup),
     report && ["active", "pending", "previous"].filter(key => report[key]).map(key =>
       el("details", "disclosure", el("summary", "", key[0].toUpperCase() + key.slice(1) + " generation"),
@@ -193,14 +192,14 @@ function manage(ctx, app, settings = false) {
   const {dialog, body, close} = modal(app.label, "drawer");
   const panel = div("tab-content");
   const tabs = div("tabs");
-  const settingsForm = !app.isFleet && editor(ctx, app, close);
+  const settingsForm = (!app.isFleet || app.units.update) && editor(ctx, app, close);
   function choose(title) {
     for (const button of tabs.children) button.setAttribute("aria-pressed", String(button.textContent === title));
     if (title === "Overview") panel.replaceChildren(overview(ctx, app, close));
     if (title === "Settings") panel.replaceChildren(settingsForm);
     if (title === "Journal") readings(panel, "app-journal", app.name);
   }
-  for (const title of app.isFleet ? ["Overview", "Journal"] : ["Overview", "Settings", "Journal"]) {
+  for (const title of settingsForm ? ["Overview", "Settings", "Journal"] : ["Overview", "Journal"]) {
     tabs.append(btn(title, null, () => choose(title)));
   }
   body.append(div("between", identity(app), badge(app.state, app.tone)), tabs, panel);
@@ -295,7 +294,8 @@ function editor(ctx, app, close) {
     {type: "submit", disabled: !!app?.pending});
   form.append(env && env.node, check("auto", "Include in scheduled updates", info?.auto_update ?? true),
     app?.pending ? alert("Wait for the current operation to finish and reopen settings.") :
-      hint(app && !env && !editable("image") ? "Home Stack manages this preset’s runtime settings during provisioning." :
+      hint(app?.isFleet ? "Scheduled updates restart Fleet only when a new image is ready to install." :
+        app && !env && !editable("image") ? "Home Stack manages this preset’s runtime settings during provisioning." :
         app?.stopped ? "Settings will take effect on start. Check for updates after starting to pull a changed image." :
         info ? "Changes to the container environment or mounts restart the application. Save image changes separately to queue an update." :
         "Published ports may be reachable from your network. Only deploy software you trust."),

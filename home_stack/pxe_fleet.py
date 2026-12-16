@@ -1,8 +1,8 @@
 """Build-time contracts for the PXE Fleet Quadlet and Pi thermostat."""
 import json
-from os import EX_CONFIG
 import re
 from shlex import quote
+from .runtime_bundle import FLEET_PREPARE
 
 FLEET_IMAGE = "localhost/pxe-fleet:local"
 FLEET_CONTROLLER_IMAGE = "ghcr.io/clammet/pxe-fleet:latest"
@@ -142,26 +142,5 @@ fi
 def load_image_script(reference, *, dashboard=False):
     if reference is None:
         return LOAD_IMAGE
-    success = f"0|{EX_CONFIG}" if dashboard else "0"
-    return LOAD_IMAGE + f"""
-reference={quote(reference)}
-config_file="$1"
-validate_candidate() {{
-    result=0
-    timeout 30s podman run --rm --network=none --pull=never -i "$candidate" \
-        python3 -m fleet.server --config /dev/stdin --validate < "$config_file" || result=$?
-    case "$result" in
-        {success}) return 0 ;;
-        *) return "$result" ;;
-    esac
-}}
-if candidate=$(timeout 60s podman pull --quiet --retry=0 --platform linux/arm64 "$reference") &&
-    [ -n "$candidate" ] &&
-    [ "$(podman image inspect --format '{{{{.Os}}}}/{{{{.Architecture}}}}' "$candidate")" = linux/arm64 ] &&
-    validate_candidate && podman tag "$candidate" {FLEET_IMAGE}; then
-    printf '%s\n' "Using PXE Fleet image from $reference"
-else
-    printf '%s\n' "Could not use PXE Fleet image from $reference. Trying the local controller image." >&2
-    podman image exists {FLEET_IMAGE}
-fi
-"""
+    recovery = " --dashboard-recovery" if dashboard else ""
+    return LOAD_IMAGE + f"\nreference={quote(reference)}\n{FLEET_PREPARE}{recovery}\n"

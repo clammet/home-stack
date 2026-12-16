@@ -1369,6 +1369,7 @@ def operate(config, action, root=ROOT, *, app_name=None, stopped_dir=STOPPED_APP
     if action == "status":
         report = {"faults": status.state["faults"], "activity": status.state.get("activity", []),
                   "maintenance": status.state.get("maintenance", {}),
+                  "fleet_last_update": status.state.get("updates", {}).get("pxe-fleet.service"),
                   "storage": {pool: storage.errors.get(pool, "mounted") for pool in storage.identities}, "apps": {}}
         for app in apps:
             report["apps"][app.app["name"]] = {
@@ -1468,7 +1469,17 @@ def main():
         except BlockingIOError:
             raise SystemExit(os.EX_TEMPFAIL) from None
         config = json.loads(CONFIG.read_text())
-        raise SystemExit(operate(config, args.action, app_name=args.app))
+        result = operate(config, args.action, app_name=args.app)
+        if args.action == "update" and args.app is None and config.get("fleet_auto_update") is True:
+            if __package__:
+                from .fleet_update import UPDATE_UNIT, active
+            else:
+                from fleet_update import UPDATE_UNIT, active
+            # The unit takes the same maintenance lock after this job releases it.
+            if active():
+                result |= bool(command("systemctl", "--no-ask-password", "--no-block", "start", "--", UPDATE_UNIT,
+                                       check=False, timeout=15))
+        raise SystemExit(result)
 
 
 if __name__ == "__main__":

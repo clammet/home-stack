@@ -2,7 +2,7 @@
 
 GitHub Actions builds `home-stack-runtime.tar.gz` from versioned source and stores it as an asset on a tagged [GitHub Release](https://github.com/clammet/home-stack/releases). The same bundle works across appliances. It contains the dashboard and its web assets, the Python controller and support modules, the Jellyfin helper scripts, and the controller's systemd units. Appliance-specific settings, certificates, SSH keys, filesystem UUIDs, app data, and generated Fleet settings stay on the Pi. A change that needs new OS packages or a new provisioning setting needs a separate maintenance deployment.
 
-Application containers continue to use the application's registry and the existing daily update job. MicroOS packages continue to use the host's OS repositories. PXE Fleet follows its own controller image reference when its service starts. [PXE Fleet controller updates](pxe-fleet.md#bundle-the-controller)
+Application containers continue to use the application's registry and the existing daily update job. MicroOS packages continue to use the host's OS repositories. The Home Stack runtime installer migrates an existing PXE Fleet registry configuration to a dedicated controller update job at the next reboot. Use **Check for updates** in the PXE Fleet application row to install controller image updates after the runtime upgrade. [PXE Fleet controller updates](pxe-fleet.md#bundle-the-controller)
 
 ## Publish a runtime release
 

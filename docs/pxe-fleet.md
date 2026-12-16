@@ -1,6 +1,6 @@
 # PXE Fleet and thermostat deployment
 
-Home Stack can bundle the PXE Fleet controller and start it as a rootful Podman Quadlet. The controller handles TFTP, NFSv4.1 and Pi OS rollouts. Its state lives under `/var/lib/pxe-fleet`, where it retains Alpine generations and the private thermostat configuration and settings. Other clients can still use persistent NFS. Manage the controller image with `pxe-fleet.service` and Podman. Home Stack's regular application image updater manages Mosquitto and Home Assistant. [Podman Quadlet documentation](https://docs.podman.io/en/stable/markdown/podman-systemd.unit.5.html)
+Home Stack can bundle the PXE Fleet controller and start it as a rootful Podman Quadlet. The controller handles TFTP, NFSv4.1 and Pi OS rollouts. Its state lives under `/var/lib/pxe-fleet`, where it retains Alpine generations and the private thermostat configuration and settings. Other clients can still use persistent NFS. Use **Check for updates** in the PXE Fleet application row to update the controller image. [Podman Quadlet documentation](https://docs.podman.io/en/stable/markdown/podman-systemd.unit.5.html)
 
 ## Configure Home Stack
 
@@ -17,11 +17,9 @@ Add `pxe_fleet` and a dedicated thermostat MQTT account to your private configur
 
 Set `pxe_fleet.controller_image` to a fully qualified registry reference. It
 defaults to `ghcr.io/clammet/pxe-fleet:latest`. Both Home Stack builders fetch
-the Linux ARM64 image and bundle it for bootstrap. At each controller service
-start, Home Stack also tries the registry and validates the candidate against
-the installed Fleet configuration before using it. If the registry is
-unavailable or the candidate cannot run, Home Stack uses the local controller
-image. With the Fleet dashboard enabled, a controller that reports a
+the Linux ARM64 image and bundle it for bootstrap. Fleet starts with the
+installed image and uses the registry at startup if it has no local image.
+With the Fleet dashboard enabled, a controller that reports a
 configuration error can still start its dashboard and list the fields to fix.
 This requires a controller image with dashboard recovery support.
 
@@ -91,4 +89,4 @@ Choose **Restart** in the **PXE Fleet** row on Home Stack to apply them. Carry t
 5. Verify closure, position feedback and a small controlled opening on the bench before enabling Heat or Auto. Check behavior during Pi, USB, broker, network and power interruptions. A powered-off or disconnected actuator can leave the valve at its last position. Provide a separate fail-close mechanism if the installation requires one.
 6. Confirm the Pi boots with NFS disabled for an Alpine-only deployment. While heating, take Home Stack offline and verify that local valve control continues. Restore the server before rebooting the Pi and check that synchronized settings come back. Back up the Fleet state and Home Stack app data before an appliance reflash or in-place controller upgrade.
 
-Restart `pxe-fleet.service` in a maintenance window to pick up the current controller image or an edited Fleet configuration. Keep `/var/lib/pxe-fleet` attached at the same location for controller upgrades.
+Restart `pxe-fleet.service` to apply an edited Fleet configuration. To check for a new controller image from the host, start `home-stack-fleet-update.service`. The job validates a changed image before restarting Fleet and restores the previous image if the client control endpoint fails verification. The controller and previous image use the same persistent Fleet data. Set `pxe_fleet.auto_update` to `true` when provisioning to opt in to scheduled container updates, or enable the setting in the dashboard afterward.

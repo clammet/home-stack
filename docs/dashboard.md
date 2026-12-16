@@ -59,7 +59,7 @@ Select the cloud download icon or open the application and select **Check for up
 
 A per-app check queues behind other Home Stack maintenance and runs even if the app has `auto_update` set to `false`. **Update containers** in Maintenance runs the same check as the daily timer for apps with `auto_update` enabled. The Applications list shows the result of the last check. See **Recorded faults** or **Maintenance journal** for failures. If a Transmission update changes the active download generation, the regular recovery job refreshes any linked Jellyfin mounts.
 
-On PXE Fleet, **Check for updates** restarts the service to run its existing image validation and fallback process. It may reuse the local image if the pull fails. With a local-only Fleet image the check is unavailable.
+PXE Fleet checks and validates its registry image while the controller is running. A changed image is installed automatically and Fleet restarts to verify it can serve client requests. If verification fails, Home Stack restores the previous controller image. **Last check** shows the result and time. To opt in to the regular container update schedule, open **PXE Fleet → Settings** and select **Include in scheduled updates**. With a local-only image, Fleet shows **Local image** and the update check is unavailable.
 
 ## Deploy changes to Home Stack
 

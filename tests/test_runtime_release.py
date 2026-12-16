@@ -56,6 +56,34 @@ class RuntimeBundleTests(unittest.TestCase):
                 self.assertIn(f"controller.py {action} --app %i", control)
             self.assertEqual(json.loads((root / runtime_bundle.MARKER).read_text())["sha256"], digest)
 
+    def test_runtime_release_migrates_an_existing_fleet_without_losing_its_source_or_seed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            config = root / runtime_bundle.CONFIG
+            config.parent.mkdir(parents=True)
+            config.write_text('{"apps": []}')
+            loader = root / runtime_bundle.FLEET_LOADER
+            bootstrap = '#!/bin/sh\nif [ -f "$STATE_DIRECTORY/bootstrap.tar" ]; then\n    load_archive\nfi\n'
+            reference = "reference=example.net/fleet:latest\n"
+            legacy = 'config_file="$1"\nvalidate_candidate() {\n    case "$result" in\n        0|78) return 0 ;;\n    esac\n}\n'
+            legacy += 'if pull_and_validate; then\n    promote\nelse\n    use_local\nfi\n'
+            thermostat = 'private="$STATE_DIRECTORY/private"\nif [ ! -e "$private" ]; then\n    seed_thermostat\nfi\n'
+            loader.write_text(bootstrap + reference + legacy + thermostat)
+            quadlet = root / "etc/containers/systemd/pxe-fleet.container"
+            quadlet.parent.mkdir(parents=True)
+            quadlet.write_text("existing Fleet Quadlet")
+            bundle = root / runtime_bundle.ASSET
+            runtime_bundle.make_bundle("v1.2.3", bundle)
+            digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
+            self.assertTrue(runtime_bundle.install_bundle(bundle, "v1.2.3", digest, root))
+            expected = bootstrap + reference + runtime_bundle.FLEET_PREPARE + " --dashboard-recovery\n" + thermostat
+            self.assertEqual(loader.read_text(), expected)
+            self.assertEqual(config.read_text(), '{"apps": []}')
+            self.assertEqual(quadlet.read_text(), "existing Fleet Quadlet")
+            self.assertTrue((root / "etc/systemd/system" / runtime_bundle.FLEET_UPDATE_UNIT).is_file())
+            self.assertTrue(runtime_bundle.migrate_fleet_loader(loader))
+            self.assertEqual(loader.read_text(), expected)
+
     def test_archive_rejects_unverified_or_non_runtime_content(self):
         with tempfile.TemporaryDirectory() as directory:
             bundle = Path(directory) / runtime_bundle.ASSET

@@ -190,11 +190,23 @@ class DashboardApplicationTests(unittest.TestCase):
 
     @patch.object(dashboard_ops, "units_status", return_value={})
     @patch.object(dashboard_ops, "run", return_value=subprocess.CompletedProcess([], 0))
-    def test_fleet_update_requires_an_image_source_and_only_restarts_the_fleet_unit(self, run, units):
+    def test_fleet_update_requires_an_image_source_and_queues_its_update_job(self, run, units):
         request = "app-update:pxe-fleet.service"
         self.assertEqual(dashboard_ops.dispatch(request, self.config, True)[0], 404)
         loader = self.root / "pxe-fleet-load-image.sh"
         loader.write_text("reference=example.net/fleet:latest\n")
         self.assertEqual(dashboard_ops.dispatch(request, self.config, False)[0], 404)
         self.assertEqual(dashboard_ops.dispatch(request, self.config, True)[0], 202)
-        run.assert_called_once_with("systemctl", "--no-ask-password", "--no-block", "restart", "--", "pxe-fleet.service")
+        run.assert_called_once_with("systemctl", "--no-ask-password", "--no-block", "start", "--",
+                                    dashboard_ops.FLEET_UPDATE_UNIT)
+        units.return_value = {dashboard_ops.FLEET_UPDATE_UNIT: {"ActiveState": "activating"}}
+        self.assertEqual(dashboard_ops.dispatch("app-control:stop:pxe-fleet.service", self.config, True)[0], 409)
+
+    def test_fleet_scheduled_updates_are_opt_in(self):
+        loader = self.root / "pxe-fleet-load-image.sh"
+        loader.write_text("reference=example.net/fleet:latest\n")
+        data = {"name": "pxe-fleet.service", "revision": "disabled", "changes": {"auto_update": True}}
+        settings = dict(self.settings, fleet=True)
+        self.assertEqual(dashboard_ops.save_application(data, settings), (200, {"saved": True}))
+        self.assertTrue(json.loads(self.path.read_text())["fleet_auto_update"])
+        self.assertEqual(dashboard_ops.save_application(data, settings)[0], 409)

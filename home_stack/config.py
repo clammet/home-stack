@@ -235,8 +235,10 @@ def proxy_listeners(dashboard):
 def validate_pxe_fleet(value, config):
     if value is None:
         return
-    fleet = merge({"config": None, "thermostat": None, "controller_image": FLEET_CONTROLLER_IMAGE,
+    fleet = merge({"config": None, "thermostat": None, "controller_image": FLEET_CONTROLLER_IMAGE, "auto_update": False,
                    "dashboard": config["dashboard"] is not None}, value, "pxe_fleet.")
+    if type(fleet["auto_update"]) is not bool or (fleet["auto_update"] and fleet["controller_image"] is None):
+        raise ValueError("pxe_fleet.auto_update must be a boolean and requires a registry image when enabled")
     if type(fleet["dashboard"]) is not bool:
         raise ValueError("pxe_fleet.dashboard must be true or false")
     if fleet["dashboard"] and config["dashboard"] is None:

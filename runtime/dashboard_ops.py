@@ -11,11 +11,13 @@ import sys
 if __package__:
     from . import dashboard_apps, runtime_update
     from .controller import APP_CONTROL_ACTIONS, CONFIG, MAINTENANCE_LOCK, ROOT, STOPPED_APPS, atomic_json
+    from .fleet_update import UNIT as FLEET_UNIT, UPDATE_UNIT as FLEET_UPDATE_UNIT, image_source as fleet_image_source
     from .storage import POOL_ROOT, StorageUnavailable, child_path
     from .web import appliance_ipv4, web_endpoints
 else:
     import dashboard_apps, runtime_update
     from controller import APP_CONTROL_ACTIONS, CONFIG, MAINTENANCE_LOCK, ROOT, STOPPED_APPS, atomic_json
+    from fleet_update import UNIT as FLEET_UNIT, UPDATE_UNIT as FLEET_UPDATE_UNIT, image_source as fleet_image_source
     from storage import POOL_ROOT, StorageUnavailable, child_path
     from web import appliance_ipv4, web_endpoints
 
@@ -26,7 +28,6 @@ MAINTENANCE = {
     "usb-scrub": "home-stack-usb-scrub.service",
 }
 WEB_PATHS = {"pihole": "/admin/", "openwisp": "/admin/", "transmission": "/transmission/web/"}
-FLEET_UNIT = "pxe-fleet.service"
 
 
 def run(*args, timeout=5):
@@ -83,14 +84,10 @@ def resources(start, report):
 
 
 def fleet_image():
-    # Older provisioned appliances also encode the optional reference in the loader.
     try:
-        for line in CONFIG.with_name("pxe-fleet-load-image.sh").read_text().splitlines():
-            if line.startswith("reference="):
-                return line.split("=", 1)[1]
-    except OSError:
-        pass
-    return None
+        return fleet_image_source(CONFIG.with_name("pxe-fleet-load-image.sh"))
+    except (OSError, ValueError):
+        return None
 
 
 def overview(config, actions, app_updates, app_controls, services):
@@ -120,6 +117,7 @@ def overview(config, actions, app_updates, app_controls, services):
             "resources": resources(start, report), "pools": dashboard_apps.pools(config),
             "applications": {a["name"]: dashboard_apps.describe(a) for a in config["apps"] if a["enabled"]},
             "fleet_image": fleet_image() if FLEET_UNIT in app_controls else None,
+            "fleet_auto_update": config.get("fleet_auto_update") is True,
             "app_links": app_links(config, report, direct) if report else {},
             "actions": actions, "app_updates": app_updates, "app_controls": app_controls, "units": units}
 
@@ -254,6 +252,19 @@ def save_application(data, settings):
         except BlockingIOError:
             return 409, {"error": "The controller is busy. Try saving again after maintenance."}
         config = json.loads(CONFIG.read_text())
+        if isinstance(data, dict) and data.get("name") == FLEET_UNIT:
+            if not settings["fleet"] or not fleet_image():
+                return 404, {"error": "PXE Fleet has no registry image configured."}
+            changes = data.get("changes")
+            if not isinstance(changes, dict) or changes.keys() != {"auto_update"} or type(changes["auto_update"]) is not bool:
+                return 400, {"error": "Only the PXE Fleet scheduled update setting can be changed here."}
+            current = config.get("fleet_auto_update") is True
+            if data.get("revision") != ("enabled" if current else "disabled"):
+                return 409, {"error": "PXE Fleet settings have changed. Reopen the settings and try again."}
+            enabled = changes["auto_update"]
+            if enabled != current:
+                atomic_json(CONFIG, dict(config, fleet_auto_update=enabled))
+            return 200, {"saved": enabled != current}
         try:
             candidate, job = dashboard_apps.change(config, settings, data, ROOT)
         except dashboard_apps.StaleSettings as error:
@@ -306,7 +317,7 @@ def dispatch(request, config, fleet, settings=None):
     if fleet:
         app_controls[FLEET_UNIT] = dict.fromkeys(APP_CONTROL_ACTIONS, FLEET_UNIT)
         if fleet_image():
-            app_updates[FLEET_UNIT] = FLEET_UNIT
+            app_updates[FLEET_UNIT] = FLEET_UPDATE_UNIT
     controlled_units = dict.fromkeys(unit for controls in app_controls.values() for unit in controls.values())
     services = [*actions.values(), *app_updates.values(), *controlled_units]
     if request == "status":
@@ -332,8 +343,6 @@ def dispatch(request, config, fleet, settings=None):
     else:
         unit = {"action": actions, "app-update": app_updates}.get(kind, {}).get(key)
     if unit:
-        if kind == "app-update" and key == FLEET_UNIT:
-            command = "restart"
         if kind in ("app-control", "app-update"):
             controls = set(app_controls[name].values())
             jobs = controls | ({app_updates[name]} if name in app_updates else set())

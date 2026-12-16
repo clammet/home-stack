@@ -323,6 +323,7 @@ dns-priority=-100
     runtime_config["storage"] = storage
     if pxe_fleet:
         runtime_config["fleet_ports"] = fleet_ports(pxe_fleet["config"], thermostat=pxe_fleet["thermostat"] is not None)
+        runtime_config["fleet_auto_update"] = pxe_fleet["auto_update"]
     if subdomains:
         runtime_config["gateway_hosts"] = proxy["hosts"]
         runtime_config["gateway_dns_names"] = hostnames(dashboard)
@@ -353,6 +354,8 @@ ForwardToWall=no
         write(payload, "podman-gateway.conf", "[Unit]\n" + firewall, 0o644)
     for name, contents in runtime_bundle.controller_units(subdomains).items():
         write(units, name, contents, 0o644)
+    if pxe_fleet and pxe_fleet["controller_image"]:
+        write(units, runtime_bundle.FLEET_UPDATE_UNIT, runtime_bundle.FLEET_UPDATE_SERVICE, 0o644)
     write(units, "home-stack.timer", """[Unit]
 Description=Recover applications and retry problem notifications
 [Timer]
