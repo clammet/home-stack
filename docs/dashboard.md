@@ -8,6 +8,16 @@ The dashboard shows live app health and deployment generations, recorded faults,
 
 The maintenance controls queue the existing recovery, container update, and MicroOS update services. The USB scrub control appears when a USB mirror is configured. An accepted request is queued in systemd. Use **Refresh status** to see the service state and **Maintenance journal** to inspect the result.
 
+## Check for application updates
+
+Select **Check for updates** next to an application to pull its configured container images and deploy them if they’ve changed. The selected app may go offline briefly while Home Stack tests the new deployment. If it fails the health checks, Home Stack restores the previous generation. Multi-container apps update as a group.
+
+A per-app check queues behind other Home Stack maintenance and runs even if the app has `auto_update` set to `false`. **Update containers** in Maintenance runs the same check as the daily timer for apps with `auto_update` enabled. The Applications list shows the result of the last check. See **Recorded faults** or **Maintenance journal** for failures. If a Transmission update changes the active download generation, the regular recovery job refreshes any linked Jellyfin mounts.
+
+## Deploy changes to Home Stack
+
+Use `update-appliance.py` to install a tagged Home Stack release, including changes to the dashboard and its update controls. The release activates when the Pi boots into the staged snapshot. The dashboard's maintenance buttons continue to manage application images and MicroOS packages. [Home Stack runtime updates](runtime-updates.md)
+
 ## Use a LAN subdomain gateway
 
 Set a top-level `domain` in your private `config.json` and map enabled web app names to subdomain labels. Home Stack reserves `dashboard.<domain>` for the dashboard. OpenWISP also uses `api.<its-hostname>`. Both OpenWISP names follow the same access settings.

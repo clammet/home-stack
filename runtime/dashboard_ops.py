@@ -30,7 +30,8 @@ def run(*args, timeout=5):
 
 
 def units_status(units):
-    result = run("systemctl", "show", "--no-pager", "--property=Id,LoadState,ActiveState,SubState,Result", "--", *units)
+    result = run("systemctl", "show", "--no-pager", "--property=Id,LoadState,ActiveState,SubState,Result,Job",
+                 "--", *units)
     states = {}
     for block in result.stdout.strip().split("\n\n"):
         values = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
@@ -39,8 +40,8 @@ def units_status(units):
     return states
 
 
-def overview(config, actions, fleet):
-    services = list(actions.values())
+def overview(config, actions, app_updates, fleet):
+    services = [*actions.values(), *app_updates.values()]
     if fleet:
         services.append("pxe-fleet.service")
     units = units_status(services)
@@ -52,7 +53,7 @@ def overview(config, actions, fleet):
         report, message = status_report(result)
     return {"hostname": config["hostname"], "report": report, "message": message,
             "app_links": app_links(config, report) if report else {},
-            "actions": actions, "units": units}
+            "actions": actions, "app_updates": app_updates, "units": units}
 
 
 def opencloud_url(name, generation):
@@ -147,13 +148,15 @@ def dispatch(request, config, fleet, settings=None):
     actions = dict(MAINTENANCE)
     if not config["storage"].get("usb_uuid"):
         del actions["usb-scrub"]
+    app_updates = {app["name"]: f"home-stack-update@{app['name']}.service"
+                   for app in config["apps"] if app["enabled"]}
     if request == "status":
-        return 200, overview(config, actions, fleet)
+        return 200, overview(config, actions, app_updates, fleet)
     kind, _, key = request.partition(":")
     if kind == "diagnostic":
-        return diagnostic(key, [*actions.values(), "health-checker.service"])
-    if kind == "action" and key in actions:
-        unit = actions[key]
+        return diagnostic(key, [*actions.values(), *app_updates.values(), "health-checker.service"])
+    unit = {"action": actions, "app-update": app_updates}.get(kind, {}).get(key)
+    if unit:
         result = run("systemctl", "--no-ask-password", "--no-block", "start", "--", unit)
         if result.returncode:
             return 503, {"error": (result.stderr.strip() or f"Could not queue {unit}.")[:2000]}

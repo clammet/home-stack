@@ -9,6 +9,7 @@ import shutil
 from .config import proxy_listeners
 from .pxe_fleet import (FLEET_ARCHIVE, QUADLET, THERMOSTAT_PACKAGE,
                         fleet_ports, fleet_spec, load_image_script, serial_suffix, thermostat_toml)
+from .runtime_bundle import controller_units
 from runtime.dashboard_config import TLS_CERTIFICATE, TLS_KEY
 from runtime.gateway import hostnames
 from runtime.images import deployment_name, image_references, jellyfin_ports, transmission_ports
@@ -364,21 +365,8 @@ ForwardToWall=no
                 if subdomains else "")
     if subdomains:
         write(payload, "podman-gateway.conf", "[Unit]\n" + firewall, 0o644)
-    for service, action in (("home-stack", "reconcile"), ("home-stack-update", "update"), ("home-stack-os-update", "os-update")):
-        boot_check = "After=health-checker.service\n" if action != "reconcile" else ""
-        write(units, service + ".service", f"""[Unit]
-Description=Home Stack {action}
-Wants=network-online.target
-After=network-online.target
-{firewall}{boot_check}[Service]
-Type=oneshot
-Environment=REBOOT_METHOD=systemd
-ExecStart=/usr/bin/python3 /etc/home-stack/controller.py {action}
-TimeoutStartSec=4h
-UMask=0077
-[Install]
-WantedBy=multi-user.target
-""", 0o644)
+    for name, contents in controller_units(subdomains).items():
+        write(units, name, contents, 0o644)
     write(units, "home-stack.timer", """[Unit]
 Description=Recover applications and retry problem notifications
 [Timer]

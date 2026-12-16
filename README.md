@@ -52,4 +52,4 @@ Copy the [example configuration](examples/configuration/README.md) to a new priv
 - Give the Pi a stable LAN address. Test Pi-hole from another LAN device before advertising it to clients, and keep the Pi's own resolver independent of Pi-hole. [Pi-hole LAN check](docs/pihole.md)
 - Check each service's guide for first-run steps. Home Assistant Zigbee devices can still need pairing, and OpenWISP requires both its dashboard and API names in LAN DNS.
 - Configure the dashboard's browser-facing origin and access mode before setup. The Let's Encrypt setup page uses a separate SSH tunnel. Published apps rely on their own logins. [Dashboard access](docs/dashboard.md)
-- `setup-appliance.py` is for first installation. Changes to this checkout or your private configuration require a deliberate maintenance deployment or reinstall. Automatic MicroOS and container updates can interrupt services.
+- `setup-appliance.py` is for first installation. Use `update-appliance.py` to stage a tagged release of the dashboard, controller, and supporting runtime code while keeping your private configuration. [Home Stack runtime updates](docs/runtime-updates.md)

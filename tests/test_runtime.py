@@ -295,6 +295,21 @@ class DeploymentTests(unittest.TestCase):
         faults = json.loads((self.root / 'status.json').read_text())['faults']
         self.assertEqual(list(faults), ['pihole:update'])
 
+    def test_manual_update_targets_one_app_and_records_the_result(self):
+        self.app.app['auto_update'] = False
+        self.config['storage']['usb_uuid'] = 'unrelated-storage'
+        self.app.deploy('old')
+        with patch.object(runtime, 'App', FakeApp):
+            for result in ('updated', 'up-to-date'):
+                with self.subTest(result=result):
+                    self.assertEqual(runtime.operate(self.config, 'update', self.root, app_name='pihole'), 0)
+                    state = json.loads(self.app.path.read_text())
+                    self.assertEqual(state['active']['image'], 'new')
+                    self.assertEqual(state['previous']['image'], 'old')
+                    status = json.loads((self.root / 'status.json').read_text())
+                    self.assertEqual(status['updates']['pihole']['result'], result)
+        self.assertEqual(list(self.root.glob('*/state.json')), [self.app.path])
+
     def test_reconcile_cannot_clear_rejected_update_fault(self):
         status = runtime.Status(self.config, self.root)
         status.record('pihole:update', 'bad version')

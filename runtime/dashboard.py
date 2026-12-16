@@ -8,6 +8,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import tempfile
@@ -257,6 +258,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, auth.settings, [("Content-Disposition", 'attachment; filename="dashboard-auth.json"')])
         elif self.command == "GET" and path == "/api/status":
             self.operation("status")
+        elif self.command == "POST" and path == "/api/app-update":
+            name = data.get("name")
+            if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,39}", name):
+                raise RequestError(400, "Invalid application name.")
+            self.operation("app-update:" + name)
         elif self.command == "POST" and path in ("/api/diagnostic", "/api/action"):
             key = data.get("name")
             if not isinstance(key, str) or not key.isascii() or not key.replace("-", "").isalnum() or len(key) > 32:

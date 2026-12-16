@@ -1,0 +1,44 @@
+name: Home Stack runtime release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+concurrency:
+  group: runtime-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Test and package the runtime
+        run: |
+          python3 -m unittest discover -s tests
+          python3 -m home_stack.runtime_bundle build --tag "$GITHUB_REF_NAME" --output dist/home-stack-runtime.tar.gz
+      - name: Publish the runtime archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$GITHUB_REF_NAME
+          asset=dist/home-stack-runtime.tar.gz
+          if draft=$(gh release view "$tag" --json isDraft --jq '.isDraft'); then
+            if [[ $draft == false ]]; then
+              gh release verify-asset "$tag" "$asset"
+              exit
+            fi
+          else
+            gh release create "$tag" --verify-tag --draft --generate-notes
+          fi
+          gh release upload "$tag" "$asset" --clobber
+          gh release edit "$tag" --draft=false
+          if [[ $(gh release view "$tag" --json isImmutable --jq '.isImmutable') != true ]]; then
+            echo 'Enable immutable releases in repository settings before publishing runtime releases.' >&2
+            exit 1
+          fi

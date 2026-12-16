@@ -137,7 +137,7 @@ class DashboardOperationTests(unittest.TestCase):
     @patch("runtime.dashboard_ops.run")
     def test_actions_only_queue_the_configured_systemd_services(self, run):
         run.return_value = subprocess.CompletedProcess([], 0)
-        config = {"storage": {}}
+        config = {"storage": {}, "apps": []}
         self.assertEqual(dispatch("action:sshd.service", config, False)[0], 404)
         self.assertEqual(dispatch("action:update --now", config, False)[0], 404)
         self.assertEqual(dispatch("action:usb-scrub", config, False)[0], 404)
@@ -145,6 +145,20 @@ class DashboardOperationTests(unittest.TestCase):
         self.assertEqual(dispatch("action:update", config, False)[0], 202)
         run.assert_called_once_with("systemctl", "--no-ask-password", "--no-block", "start", "--",
                                     "home-stack-update.service")
+
+
+    @patch("runtime.dashboard_ops.run")
+    def test_manual_updates_only_queue_enabled_apps_by_exact_name(self, run):
+        run.return_value = subprocess.CompletedProcess([], 0)
+        name = "media-" + "a" * 34
+        config = {"storage": {}, "apps": [{"name": name, "enabled": True, "auto_update": False},
+                                          {"name": "disabled", "enabled": False}]}
+        for rejected in ("unknown", "disabled", name + ".service", name + "\nreconcile"):
+            self.assertEqual(dispatch("app-update:" + rejected, config, False)[0], 404)
+        run.assert_not_called()
+        unit = f"home-stack-update@{name}.service"
+        self.assertEqual(dispatch("app-update:" + name, config, False), (202, {"unit": unit}))
+        run.assert_called_once_with("systemctl", "--no-ask-password", "--no-block", "start", "--", unit)
 
 
 @unittest.skipUnless(find_spec("fido2"), "requires the dashboard's FIDO2 dependency")

@@ -225,11 +225,12 @@ class SetupBoundaryTests(unittest.TestCase):
                 self.assertEqual(request(port, host, "/api/session")[0], 400)
                 self.assertEqual(request(backend, host, "/api/proxy")[0], 401)
                 self.assertEqual(request(backend, host, "/api/proxy/routes", {}, settings["origin"])[0], 401)
+                self.assertEqual(request(backend, host, "/api/app-update", {"name": "ha"}, settings["origin"])[0], 401)
                 self.assertEqual(request(port, local, "/api/enrollment-code", {}, settings["origin"])[0], 403)
                 self.assertEqual(request(port, local, "/api/proxy/request", {"agree": True}, "https://evil.test")[0], 403)
                 for path in ("/api/status", "/api/auth-export"):
                     self.assertEqual(request(port, local, path)[0], 404)
-                for path in ("/api/action", "/api/proxy/routes", "/api/passkey/begin"):
+                for path in ("/api/action", "/api/app-update", "/api/proxy/routes", "/api/passkey/begin"):
                     self.assertEqual(request(port, local, path, {}, "http://" + local)[0], 404)
                 operation.assert_not_called()
                 self.assertEqual(json.loads(request(port, local, "/api/proxy")[1])["key"], "proxy:certificate")
@@ -237,6 +238,13 @@ class SetupBoundaryTests(unittest.TestCase):
                 self.assertEqual(request(backend, host, "/api/passkey/begin", {}, settings["origin"])[0], 403)
                 started = request(backend, host, "/api/passkey/begin", {"code": code}, settings["origin"])
                 self.assertTrue(json.loads(started[1])["registering"])
+                app = {"name": "media-" + "a" * 34}
+                with patch.object(server.auth, "signed_in", return_value=True):
+                    self.assertEqual(request(backend, host, "/api/app-update", app, "https://evil.test")[0], 403)
+                    self.assertEqual(request(backend, host, "/api/app-update", {"name": "media\nstatus"},
+                                             settings["origin"])[0], 400)
+                    response = request(backend, host, "/api/app-update", app, settings["origin"])
+                    self.assertEqual(json.loads(response[1]), {"key": "app-update:" + app["name"]})
 
 
 class Echo(BaseHTTPRequestHandler):

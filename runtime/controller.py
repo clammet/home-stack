@@ -1130,6 +1130,10 @@ class Status:
             "status": "problem" if error else "recovered", "message": error or "Recovered", "time": int(time.time())}
         atomic_json(self.path, self.state)
 
+    def record_update(self, name, result):
+        self.state.setdefault("updates", {})[name] = {"result": result, "time": int(time.time())}
+        atomic_json(self.path, self.state)
+
     def flush(self):
         url = self.config["notifications"]["webhook_url"]
         if not url:
@@ -1170,12 +1174,17 @@ def update_gateway_dns(config, root):
                 staged.unlink(missing_ok=True)
 
 
-def operate(config, action, root=ROOT):
+def operate(config, action, root=ROOT, *, app_name=None):
+    enabled = [a for a in config["apps"] if a["enabled"]]
+    if app_name is not None:
+        enabled = [a for a in enabled if a["name"] == app_name]
+        if not enabled:
+            print(f"No enabled application named {app_name!r}", file=sys.stderr)
+            return 1
     storage = Storage(config.get("storage", {}), command)
     presets = {"immich": ImmichApp, "opencloud": OpenCloudApp, "openwisp": OpenWispApp,
                "transmission": TransmissionApp, "jellyfin": JellyfinApp}
-    apps = [presets.get(a["kind"], App)(config, a, root, storage)
-            for a in config["apps"] if a["enabled"]]
+    apps = [presets.get(a["kind"], App)(config, a, root, storage) for a in enabled]
     # Refresh the consumer after the producer has committed its active generation.
     apps.sort(key=lambda app: isinstance(app, JellyfinApp) and bool(app.app["settings"].get("transmission")),
               reverse=action == "stop")
@@ -1194,6 +1203,8 @@ def operate(config, action, root=ROOT):
             dns_failed = True
             status.record("gateway:dns", "Unable to update Pi-hole's gateway host records")
     for pool in storage.identities:
+        if app_name is not None and pool not in apps[0].storage_pools():
+            continue
         try:
             storage.prepare(pool, start=manage)
         except StorageUnavailable as error:
@@ -1234,6 +1245,7 @@ def operate(config, action, root=ROOT):
                 "healthy": app not in unavailable and app.healthy(),
                 "active": app.state["active"], "pending": app.state["pending"],
                 "setup": json.loads(setup.read_text()) if setup.exists() else None,
+                "last_update": status.state.get("updates", {}).get(app.app["name"]),
             }
         print(json.dumps(report, indent=2))
         return int(bool(status.state["faults"] or storage.errors or unavailable))
@@ -1243,7 +1255,8 @@ def operate(config, action, root=ROOT):
             status.flush()
             return 1
         try:
-            command("transactional-update", "--non-interactive", "--drop-if-no-change", "cleanup", "dup", "reboot", timeout=10800)
+            command("transactional-update", "--non-interactive", "--continue", "--drop-if-no-change",
+                    "cleanup", "dup", "reboot", timeout=10800)
             status.record("os")
         except (RuntimeError, OSError, subprocess.TimeoutExpired):
             status.record("os", "Transactional OS update failed; previous system retained")
@@ -1254,11 +1267,15 @@ def operate(config, action, root=ROOT):
     failed = bool(storage.errors) or dns_failed
     for app in apps:
         name = app.app["name"]
+        updating = action == "update" and (app_name is not None or app.app["auto_update"])
+        update_result = "failed"
         try:
             app.check_storage()
             # Updating one application must not prevent recovery of another.
-            if action == "update" and app.app["auto_update"]:
+            if updating:
+                active = app.state["active"]
                 app.update()
+                update_result = "up-to-date" if app.state["active"] == active else "updated"
                 status.record(name + ":update")
             else:
                 app.reconcile()
@@ -1281,6 +1298,12 @@ def operate(config, action, root=ROOT):
             failed = True
             # Runtime exceptions never include command output/environment secrets.
             status.record(name + (":update" if action == "update" else ":runtime"), str(error))
+        if updating:
+            try:
+                status.record_update(name, update_result)
+            except OSError:
+                failed = True
+                print(f"Could not save the update result for {name}", file=sys.stderr)
     status.flush()
     return int(failed)
 
@@ -1288,8 +1311,11 @@ def operate(config, action, root=ROOT):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("reconcile", "update", "check", "stop", "status", "os-update"))
+    parser.add_argument("--app", help="Update only this enabled application, regardless of its schedule")
     parser.add_argument("--no-wait", action="store_true", help="Return immediately if maintenance holds the status lock")
     args = parser.parse_args()
+    if args.app is not None and args.action != "update":
+        parser.error("--app is only available for update")
     if args.no_wait and args.action != "status":
         parser.error("--no-wait is only available for status")
     os.umask(0o077)
@@ -1300,7 +1326,7 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if args.no_wait else 0))
         except BlockingIOError:
             raise SystemExit(os.EX_TEMPFAIL) from None
-        raise SystemExit(operate(config, args.action))
+        raise SystemExit(operate(config, args.action, app_name=args.app))
 
 
 if __name__ == "__main__":
