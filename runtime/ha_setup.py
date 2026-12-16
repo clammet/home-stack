@@ -327,8 +327,6 @@ class Initializer:
             else:
                 record = next((row for row in devices if device_matches(row, item["match"])), None)
             if not record:
-                if item.get("required", True):
-                    self.pending.append("device:" + str(index))
                 continue
             if self.state["devices"].get(key) == record["id"]:
                 continue
@@ -345,8 +343,6 @@ class Initializer:
             record = next((row for row in entities if row["platform"] == item["platform"]
                            and row["unique_id"] == item["unique_id"]), None)
             if not record:
-                if item.get("required", False):
-                    self.pending.append("entity:" + str(index))
                 continue
             identity = record.get("id", record["platform"] + ":" + record["unique_id"])
             applied = self.state["entities"].get(key)
@@ -373,10 +369,7 @@ class Initializer:
         available = {row["entity_id"] for row in states if row["state"] not in ("unknown", "unavailable")}
         for index, item in enumerate(self.spec.get("device_settings", [])):
             key = str(index)
-            if self.state["settings"].get(key):
-                continue
-            if item["entity_id"] not in available:
-                self.pending.append("device_setting:" + str(index))
+            if self.state["settings"].get(key) or item["entity_id"] not in available:
                 continue
             domain, service = item["action"].split(".")
             await self.api.request("POST", "/api/services/" + domain + "/" + service,
@@ -384,20 +377,15 @@ class Initializer:
             self.state["settings"][key] = True
             self.checkpoint()
 
-    async def activate(self, states):
+    async def activate(self):
         settings = self.spec.get("automations")
-        if not settings or self.state.get("automations_loaded"):
-            return
-        available = {row["entity_id"] for row in states if row["state"] not in ("unknown", "unavailable")}
-        missing = set(settings["requires"]) - available
-        if missing or self.errors:
-            self.pending.append("automations:waiting_for_devices")
+        if not settings or self.state.get("automations_loaded") or self.errors:
             return
         source = self.directory / settings["source"]
         target = self.directory / "automations.yaml"
         if not source.is_file():
             raise SetupError("automation_seed_missing")
-        # Refuse to overwrite user-created automations while waiting for pairing.
+        # Preserve automations the user saved before the seed was activated.
         if target.exists() and target.read_text().strip() not in ("", "[]", source.read_text().strip()):
             raise SetupError("automation_file_changed_before_initialization")
         temporary = target.with_suffix(".tmp")
@@ -428,7 +416,7 @@ class Initializer:
         await self.registries(devices, entities)
         states = await self.api.request("GET", "/api/states")
         await self.device_settings(states)
-        await self.activate(states)
+        await self.activate()
         return {"status": "error" if self.errors else ("waiting" if self.pending else "complete"),
                 "pending": self.pending, "errors": self.errors}
 

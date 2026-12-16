@@ -197,11 +197,10 @@ def validate_setup(setup):
             raise ValueError("Invalid initial device setting")
     automation = setup.get("automations")
     if automation is not None:
-        if set(automation) != {"source", "requires"} or not isinstance(automation["requires"], list):
-            raise ValueError("automations needs source and requires")
+        # Accept the obsolete entity list in existing manifests.
+        if not isinstance(automation, dict) or "source" not in automation or set(automation) - {"source", "requires"}:
+            raise ValueError("automations needs a source")
         seed_name(automation["source"])
-        if not all(isinstance(name, str) and re.fullmatch(r"[a-z_]+\.[a-z0-9_]+", name) for name in automation["requires"]):
-            raise ValueError("automations.requires must contain entity IDs")
 
 
 def validate_matcher(matcher, entries, allow_entry=True):

@@ -143,17 +143,21 @@ class InitializerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.api.calls, [])
         self.assertEqual(self.init.errors, ["entity_name_collision:0"])
 
-    async def test_automations_wait_for_pairing_then_load_only_once(self):
+    async def test_setup_completes_and_loads_automations_before_devices_appear(self):
         (self.root / "source.yaml").write_text("- alias: Example\n")
         (self.root / "automations.yaml").write_text("[]\n")
+        self.spec["devices"] = [{"match": {"entry": "device"}, "required": True}]
+        self.spec["entities"] = [{"platform": "zha", "unique_id": "a", "entity_id": "light.example", "required": True}]
+        self.spec["device_settings"] = [{"entity_id": "switch.example", "action": "switch.turn_on"}]
         self.spec["automations"] = {"source": "source.yaml", "requires": ["light.example"]}
-        await self.init.activate([])
-        self.assertEqual((self.root / "automations.yaml").read_text(), "[]\n")
-        await self.init.activate([{"entity_id": "light.example", "state": "off"}])
+        self.assertEqual(await self.init.run(), {"status": "complete", "pending": [], "errors": []})
         self.assertTrue(self.state["automations_loaded"])
+        self.assertEqual((self.root / "automations.yaml").read_text(), "- alias: Example\n")
+        self.assertEqual(self.state["settings"], {})
         (self.root / "automations.yaml").write_text("user edit\n")
-        await self.init.activate([])
+        await self.init.run()
         self.assertEqual((self.root / "automations.yaml").read_text(), "user edit\n")
+        self.assertEqual(self.api.calls.count(("POST", "/api/services/automation/reload", {})), 1)
 
     async def test_device_settings_are_initial_only(self):
         self.spec["device_settings"] = [{"entity_id": "number.example", "action": "number.set_value", "data": {"value": 20}}]

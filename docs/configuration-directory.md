@@ -64,10 +64,10 @@ The manifest supports:
 - `owner`: new owner's `name`, `username`, `language`, and a private `password` reference.
 - `integrations`: stable `key`, integration `domain`, optional `match_device`, and `steps`, a mapping from HA configuration-flow step IDs to submissions. Optional `options_steps` initializes integration options.
 - `floors` and `areas`: each has a stable local `key` and `name`, plus native registry settings such as `icon`, `level`, or `floor_id`.
-- `devices`: match an `identifier` or `connection` pair, or a configured integration `entry` key, then set optional `name` and `area`. `required` defaults to true.
-- `entities`: match `platform` and hardware-derived `unique_id`, then assign `entity_id`, optional `name`, `icon`, `area` and `disabled_by`. `required` defaults to false. A naming collision is reported rather than reassigning another device's entity.
+- `devices`: match an `identifier` or `connection` pair, or a configured integration `entry` key, then set optional `name` and `area` once the device appears.
+- `entities`: match `platform` and hardware-derived `unique_id`, then assign `entity_id`, optional `name`, `icon`, `area` and `disabled_by` once the entity appears. A naming collision is reported rather than reassigning another device's entity.
 - `device_settings`: initial `entity_id`, supported `action`, and `data`. Only number values, select options and switch on/off actions are accepted. Successful settings are checkpointed and are not repeatedly enforced over later UI edits.
-- `automations`: a relative `source` seed file and a `requires` entity list. Start with an empty `automations.yaml`; activation waits until these entities are available. The initializer copies the staged automations and reloads them once. It refuses to overwrite automations created manually while waiting for pairing.
+- `automations`: a relative `source` seed file. Start with an empty `automations.yaml`. The initializer copies the staged automations and reloads them once during setup, even before devices have paired. It preserves an existing automation file with user changes.
 
 For radio steps, `{"serial_by_id": "SYNTHETIC-USB-IDENTITY"}` resolves to the container's serial-by-id device path. `{"radio_type_name": "ezsp"}` resolves the HA version's actual radio-choice description. These avoid machine-specific absolute paths and translated radio display strings in the manifest.
 
@@ -77,7 +77,7 @@ Initialization uses the same onboarding/configuration/registry interfaces as HA'
 
 The initializer checkpoints authentication, successful entries, in-progress flows, registry assignments, device settings and automation activation in a private state file inside HA's data generation. This state follows normal application update/rollback copies; it is not exported into the configuration repository.
 
-The normal five-minute reconciliation timer retries unfinished work. To retry immediately after pairing, run `systemctl start home-stack.service`. `controller.py status` includes each application's sanitized `setup` progress, pending items and error codes. Pending pairing is a waiting state; initialization errors are durable faults and use the existing notification system. Runtime HA availability checks remain separate from commissioning completeness.
+The normal five-minute reconciliation timer retries unfinished integrations and applies names, areas and initial settings to devices as they appear. To apply them immediately after pairing, run `systemctl start home-stack.service`. Setup can complete before any of those devices appear. The old `required` flags and `automations.requires` list are ignored. `controller.py status` includes sanitized setup progress, pending integration flows and error codes. Initialization errors are durable faults and use the existing notification system.
 
 Retries reuse integrations created during onboarding or a previous setup attempt, including radio entries. When initializing a radio for the first time, the initializer submits the network-formation choice from the manifest. Physical device reset and joining remain commissioning tasks.
 
@@ -103,6 +103,6 @@ Both presets generate first-login credentials on the appliance. To supply your o
 
 ## Validation
 
-Tests cover path confinement, opaque secret resolution, private overlays, database rejection, macOS transfer round trips, first-generation seeding, credential-free command arguments, resumable setup, entity identity/collisions, preservation of UI edits, and delayed automation activation. These are software-level checks. Fresh onboarding on the pinned HA image and Pi hardware acceptance are still required; test success does not claim that a Pi/NVMe image has booted or that devices have paired.
+Tests cover path confinement, opaque secret resolution, private overlays, database rejection, macOS transfer round trips, first-generation seeding, credential-free command arguments, resumable setup, entity identity/collisions, preservation of UI edits, and automation activation before pairing. These are software-level checks. Fresh onboarding on the pinned HA image and Pi hardware acceptance are still required; test success does not claim that a Pi/NVMe image has booted or that devices have paired.
 
 The relevant upstream implementations are [HA onboarding](https://github.com/home-assistant/core/blob/dev/homeassistant/components/onboarding/views.py), [configuration flows](https://github.com/home-assistant/core/blob/dev/homeassistant/components/config/config_entries.py), and the [Mosquitto password tool](https://mosquitto.org/man/mosquitto_passwd-1.html).
