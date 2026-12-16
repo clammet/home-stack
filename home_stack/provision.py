@@ -9,7 +9,7 @@ import shutil
 from .config import proxy_listeners
 from .pxe_fleet import (FLEET_ARCHIVE, FLEET_IMAGE, THERMOSTAT_PACKAGE, THERMOSTAT_SERVER_IP, fleet_quadlet,
                         fleet_ports, fleet_spec, load_image_script, serial_suffix, thermostat_toml)
-from .runtime_bundle import controller_units
+from . import runtime_bundle
 from runtime.dashboard_config import TLS_CERTIFICATE, TLS_KEY
 from runtime.gateway import hostnames
 from runtime.images import deployment_name, image_references, jellyfin_ports, transmission_ports
@@ -251,6 +251,9 @@ def dashboard_seed(settings, fleet, payload, units):
         source = RUNTIME.parent / "dashboard_ui" / name
         write(dashboard, f"dashboard_ui/{name}", source.read_text(), 0o644)
     write(payload, "dashboard_ops.py", RUNTIME.with_name("dashboard_ops.py").read_text())
+    write(payload, "runtime_update.py", RUNTIME.with_name("runtime_update.py").read_text())
+    write(payload, "runtime_bundle.py", Path(runtime_bundle.__file__).read_text())
+    write(units, runtime_bundle.UPDATE_UNIT, runtime_bundle.UPDATE_SERVICE, 0o644)
     config = dict(settings, fleet=fleet is not None, fleet_dashboard=bool(fleet and fleet["dashboard"]))
     tls = config["tls"]
     config["tls"] = tls is not None
@@ -323,7 +326,7 @@ for asset in payload/dashboard/*; do
     chmod -R a+rX "{target}/${{asset##*/}}"
 done
 install -m 640 -g home-stack-dashboard payload/dashboard.json {target}/settings.json
-{tls_install}install -m 600 payload/dashboard_ops.py {etc / 'home-stack'}/
+{tls_install}install -m 600 payload/dashboard_ops.py payload/runtime_update.py payload/runtime_bundle.py {etc / 'home-stack'}/
 """
 
 
@@ -396,7 +399,7 @@ ForwardToWall=no
                 if subdomains else "")
     if subdomains:
         write(payload, "podman-gateway.conf", "[Unit]\n" + firewall, 0o644)
-    for name, contents in controller_units(subdomains).items():
+    for name, contents in runtime_bundle.controller_units(subdomains).items():
         write(units, name, contents, 0o644)
     write(units, "home-stack.timer", """[Unit]
 Description=Recover applications and retry problem notifications

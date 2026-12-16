@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from home_stack import runtime_bundle, update
+from runtime import dashboard_ops, runtime_update
 
 
 class RuntimeBundleTests(unittest.TestCase):
@@ -43,6 +44,9 @@ class RuntimeBundleTests(unittest.TestCase):
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             self.assertTrue((root / "etc/home-stack-dashboard/dashboard_ui/dashboard.js").is_file())
             self.assertTrue((root / "etc/home-stack/proxy.py").is_file())
+            self.assertTrue((root / "etc/home-stack/runtime_update.py").is_file())
+            self.assertEqual((root / "etc/systemd/system" / runtime_bundle.UPDATE_UNIT).read_text(),
+                             runtime_bundle.UPDATE_SERVICE)
             self.assertEqual((root / "etc/home-stack/jellyfin/ffmpeg").stat().st_mode & 0o777, 0o755)
             service = (root / "etc/systemd/system/home-stack-update@.service").read_text()
             self.assertIn("Requires=home-stack-gateway-firewall.service", service)
@@ -65,6 +69,89 @@ class RuntimeBundleTests(unittest.TestCase):
             digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
             with self.assertRaisesRegex(ValueError, "Unexpected runtime archive entry"):
                 runtime_bundle.read_bundle(bundle, "v1.2.3", digest)
+
+
+class ApplianceUpdateTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.state = self.root / "state"
+        context = patch.multiple(runtime_update, STATE=self.state, MARKER=self.root / "running.json",
+                                 WORK_ROOT=self.root)
+        context.start()
+        self.addCleanup(context.stop)
+        self.tag = "v1.3.0"
+        asset = self.root / runtime_bundle.ASSET
+        runtime_bundle.make_bundle(self.tag, asset)
+        self.archive = asset.read_bytes()
+        self.asset = {"name": runtime_bundle.ASSET, "size": len(self.archive),
+                      "digest": "sha256:" + hashlib.sha256(self.archive).hexdigest(),
+                      "browser_download_url": f"{runtime_update.DOWNLOAD}/{self.tag}/{runtime_bundle.ASSET}"}
+        self.metadata = {"tag_name": self.tag, "draft": False, "prerelease": False,
+                         "immutable": True, "assets": [self.asset]}
+
+    def test_check_pins_the_immutable_release_and_rejects_unchecked_or_older_versions(self):
+        with patch.object(runtime_update, "fetch", return_value=json.dumps(self.metadata).encode()) as fetch:
+            runtime_update.check()
+            fetch.assert_called_once_with(runtime_update.API + "/latest", 1024 * 1024)
+            self.assertTrue(runtime_update.status()["available"])
+            with self.assertRaisesRegex(ValueError, "Check for updates"):
+                runtime_update.prepare_install("v1.3.1")
+            runtime_update.MARKER.write_text('{"tag":"v1.4.0"}')
+            self.assertFalse(runtime_update.status()["available"])
+            with self.assertRaisesRegex(ValueError, "Check for updates"):
+                runtime_update.prepare_install(self.tag)
+        for changes in ({"immutable": False}, {"draft": True}, {"prerelease": True},
+                        {"assets": [dict(self.asset, digest="sha256:123")]},
+                        {"assets": [dict(self.asset, browser_download_url="https://example.net/other")]}):
+            with patch.object(runtime_update, "fetch", return_value=json.dumps(dict(self.metadata, **changes)).encode()):
+                with self.assertRaises(ValueError):
+                    runtime_update.check()
+
+    def test_install_verifies_the_download_and_stages_before_scheduling_a_reboot(self):
+        metadata = json.dumps(self.metadata).encode()
+        with patch.object(runtime_update, "fetch", return_value=metadata):
+            runtime_update.check()
+            runtime_update.prepare_install(self.tag)
+        with patch.object(runtime_update, "fetch", side_effect=(metadata, b"x" + self.archive[1:])), \
+                patch.object(runtime_bundle, "stage_bundle") as stage, \
+                patch.object(runtime_update.subprocess, "run") as reboot:
+            self.assertEqual(runtime_update.install(), 1)
+            self.assertEqual(runtime_update.status()["install"]["phase"], "failed")
+            stage.assert_not_called()
+            reboot.assert_not_called()
+
+        def inspect_transaction(bundle, tag, digest, installer):
+            self.assertEqual(tag, self.tag)
+            self.assertEqual(digest, self.asset["digest"].removeprefix("sha256:"))
+            self.assertEqual(bundle.read_bytes(), self.archive)
+            self.assertEqual(installer.read_bytes(), Path(runtime_bundle.__file__).read_bytes())
+            reboot.assert_not_called()
+
+        with patch.object(runtime_update, "fetch", side_effect=(metadata, self.archive)), \
+                patch.object(runtime_bundle, "stage_bundle", side_effect=inspect_transaction) as stage, \
+                patch.object(runtime_update.subprocess, "run") as reboot:
+            self.assertEqual(runtime_update.install(), 0)
+            stage.assert_called_once()
+            self.assertEqual(runtime_update.status()["install"]["phase"], "rebooting")
+            self.assertEqual(reboot.call_args.args[0][-2:], ["systemctl", "reboot"])
+
+    def test_dashboard_checks_and_queues_only_the_selected_runtime_update(self):
+        service = {runtime_update.UNIT: {"LoadState": "loaded", "ActiveState": "inactive", "Job": "0"}}
+        with patch.object(dashboard_ops, "units_status", return_value=service), \
+                patch.object(runtime_update, "fetch", return_value=json.dumps(self.metadata).encode()) as fetch, \
+                patch.object(dashboard_ops, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+            self.assertFalse(dashboard_ops.runtime_release("status")[1]["available"])
+            fetch.assert_not_called()
+            self.assertEqual(dashboard_ops.runtime_release(f"install:{self.tag}")[0], 409)
+            self.assertTrue(dashboard_ops.runtime_release("check")[1]["available"])
+            self.assertEqual(dashboard_ops.runtime_release("install:v1.3.1")[0], 409)
+            run.assert_not_called()
+            self.assertEqual(dashboard_ops.runtime_release(f"install:{self.tag}")[0], 202)
+            run.assert_called_once_with("systemctl", "--no-ask-password", "--no-block", "start", "--", runtime_update.UNIT)
+            service[runtime_update.UNIT]["ActiveState"] = "activating"
+            self.assertEqual(dashboard_ops.runtime_release(f"install:{self.tag}")[0], 409)
 
 
 class UpdateCommandTests(unittest.TestCase):

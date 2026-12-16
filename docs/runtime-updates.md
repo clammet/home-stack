@@ -16,7 +16,13 @@ To build an archive locally for inspection, run this from the checkout.
 python3 -m home_stack.runtime_bundle build --tag v1.0.0 --output dist/home-stack-runtime.tar.gz
 ```
 
-## Update an installed Pi
+## Update from the dashboard
+
+Open **Maintenance → Home Stack runtime** and select **Check for updates**. The dashboard shows the running version and any newer public Home Stack release. **Install and reboot** queues the selected version. The appliance checks GitHub's immutable release metadata over HTTPS, verifies the archive's SHA-256, stages it under the maintenance lock, and reboots after staging succeeds. Sign in again after the reboot to check the running version. [GitHub release assets API](https://docs.github.com/en/rest/releases/assets)
+
+Install the first release that contains the dashboard updater from a workstation. The workstation updater also supports manually selecting a release and verifies the archive against GitHub's signed release attestation.
+
+## Update from a workstation
 
 Use a current Home Stack checkout on your workstation with Python 3.9 or newer, an authenticated GitHub CLI that supports `gh release verify-asset`, and the SSH key already authorized on the Pi. The workstation downloads and verifies the selected release against GitHub's attestation before sending the archive over SSH. This also works with a private repository when your workstation's GitHub account has read access. [GitHub CLI asset verification](https://cli.github.com/manual/gh_release_verify-asset)
 

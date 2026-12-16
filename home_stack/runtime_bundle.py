@@ -1,6 +1,7 @@
 """Build and install Home Stack's configuration-free runtime payload."""
 
 import argparse
+import fcntl
 import gzip
 import hashlib
 from io import BytesIO
@@ -21,6 +22,19 @@ SETTINGS = Path("etc/home-stack-dashboard/settings.json")
 LOCK = Path("run/home-stack.lock")
 MAX_BUNDLE = 2 * 1024 * 1024
 TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", re.ASCII)
+INSTALLER = "runtime/runtime_bundle.py"
+UPDATE_UNIT = "home-stack-runtime-install.service"
+UPDATE_SERVICE = """[Unit]
+Description=Install a Home Stack runtime release
+Wants=network-online.target
+After=network-online.target health-checker.service
+
+[Service]
+Type=oneshot
+ExecStart=python3 -B %E/home-stack/runtime_update.py
+TimeoutStartSec=4h
+UMask=0077
+"""
 
 APP_CONTROL_UNITS = {
     "home-stack-app-start@.service": "start --app %i",
@@ -42,6 +56,7 @@ DASHBOARD = {name: (Path("etc/home-stack-dashboard") / name, 0o644)
 DASHBOARD["dashboard_ops.py"] = (Path("etc/home-stack/dashboard_ops.py"), 0o600)
 PROXY = {name: (Path("etc/home-stack") / name, 0o600) for name in ("proxy.py", "gateway.py")}
 JELLYFIN = {name: (Path("etc/home-stack") / name, 0o755) for name in ("jellyfin/ffmpeg", "jellyfin/ffprobe")}
+UPDATER = {name: (Path("etc/home-stack") / name, 0o600) for name in ("runtime_bundle.py", "runtime_update.py")}
 
 
 def version(tag):
@@ -78,7 +93,9 @@ def make_bundle(tag, output):
     version(tag)
     runtime = Path(__file__).resolve().parents[1] / "runtime"
     files = {f"runtime/{name}": (runtime / name).read_bytes()
-             for name in {*CORE, *DASHBOARD, *PROXY, *JELLYFIN}}
+             for name in {*CORE, *DASHBOARD, *PROXY, *JELLYFIN, "runtime_update.py"}}
+    files[INSTALLER] = Path(__file__).read_bytes()
+    files[f"units/{UPDATE_UNIT}"] = UPDATE_SERVICE.encode()
     for variant in ("default", "gateway"):
         files.update({f"units/{variant}/{name}": unit.encode()
                       for name, unit in controller_units(variant == "gateway").items()})
@@ -95,27 +112,56 @@ def make_bundle(tag, output):
         raise ValueError("Runtime archive exceeds the supported bundle size")
 
 
-def read_bundle(bundle, tag, digest):
-    version(tag)
+def archive_files(bundle, digest):
     with bundle.open("rb") as stream:
         raw = stream.read(MAX_BUNDLE + 1)
     if len(raw) > MAX_BUNDLE or hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError("Runtime archive failed the transfer integrity check")
+    files = {}
+    size = 0
+    with tarfile.open(fileobj=BytesIO(raw), mode="r|gz") as archive:
+        for member in archive:
+            size += member.size
+            if (len(files) >= 256 or size > MAX_BUNDLE * 4 or member.size > MAX_BUNDLE
+                    or member.name in files or not member.isfile() or member.issparse()):
+                raise ValueError(f"Unexpected runtime archive entry {member.name!r}")
+            files[member.name] = archive.extractfile(member).read()
+    return files
+
+
+def read_bundle(bundle, tag, digest):
+    version(tag)
     expected = {f"runtime/{name}" for name in {*CORE, *DASHBOARD, *PROXY, *JELLYFIN}}
     for variant in ("default", "gateway"):
         expected.update(f"units/{variant}/{name}" for name in CONTROLLER_ACTIONS if name not in APP_CONTROL_UNITS)
     control_units = {f"units/{variant}/{name}" for variant in ("default", "gateway") for name in APP_CONTROL_UNITS}
     expected.add("release.json")
     current = expected | control_units
-    files = {}
-    with tarfile.open(fileobj=BytesIO(raw), mode="r|gz") as archive:
-        for member in archive:
-            if member.name not in current or member.name in files or not member.isfile() or member.size > MAX_BUNDLE:
-                raise ValueError(f"Unexpected runtime archive entry {member.name!r}")
-            files[member.name] = archive.extractfile(member).read()
-    if files.keys() not in (expected, current) or json.loads(files["release.json"]) != {"format": 1, "tag": tag}:
+    updatable = current | {f"runtime/{name}" for name in UPDATER} | {f"units/{UPDATE_UNIT}"}
+    files = archive_files(bundle, digest)
+    for name in files.keys() - updatable:
+        raise ValueError(f"Unexpected runtime archive entry {name!r}")
+    if files.keys() not in (expected, current, updatable) or json.loads(files["release.json"]) != {"format": 1, "tag": tag}:
         raise ValueError("Runtime archive is incomplete or has an unsupported release manifest")
     return files
+
+
+def bundled_installer(bundle, tag, digest):
+    # A verified newer release supplies its installer so it can introduce new runtime files.
+    version(tag)
+    files = archive_files(bundle, digest)
+    manifest = json.loads(files.get("release.json", b"{}"))
+    if not isinstance(manifest, dict) or manifest.get("tag") != tag or not files.get(INSTALLER):
+        raise ValueError("The release does not contain a matching dashboard installer.")
+    return files[INSTALLER]
+
+
+def stage_bundle(bundle, tag, digest, installer):
+    version(tag)
+    with open(Path(os.sep) / LOCK, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        subprocess.run(["transactional-update", "--non-interactive", "--continue", "--drop-if-no-change", "run",
+                        sys.executable, "-B", str(installer), "install", str(bundle), tag, digest], check=True)
 
 
 def replace_file(path, data, mode):
@@ -150,6 +196,8 @@ def install_bundle(bundle, tag, digest, root):
     selected = dict(CORE)
     if settings is not None:
         selected.update(DASHBOARD)
+        if INSTALLER in files:
+            selected.update(UPDATER)
         if settings.get("proxy"):
             selected.update(PROXY)
     if any(app["enabled"] and app["kind"] == "jellyfin" for app in config["apps"]):
@@ -161,9 +209,13 @@ def install_bundle(bundle, tag, digest, root):
         unit = f"units/{variant}/{name}"
         if unit in files:
             replace_file(root / "etc/systemd/system" / name, files[unit], 0o644)
+    if settings is not None and INSTALLER in files:
+        replace_file(root / "etc/systemd/system" / UPDATE_UNIT, files[f"units/{UPDATE_UNIT}"], 0o644)
     modules = "import controller, ha_setup"
     if settings is not None:
         modules += ", dashboard_ops"
+        if INSTALLER in files:
+            modules += ", runtime_update"
         if settings.get("proxy"):
             modules += ", proxy"
         subprocess.run([sys.executable, "-B", "-c", "import dashboard"], cwd=settings_path.parent, check=True)
@@ -183,10 +235,16 @@ def main():
     install.add_argument("archive", type=Path)
     install.add_argument("tag")
     install.add_argument("digest")
+    stage = commands.add_parser("stage", help="Stage a runtime update in a new transactional snapshot")
+    stage.add_argument("archive", type=Path)
+    stage.add_argument("tag")
+    stage.add_argument("digest")
     args = parser.parse_args()
     try:
         if args.command == "build":
             make_bundle(args.tag, args.output)
+        elif args.command == "stage":
+            stage_bundle(args.archive, args.tag, args.digest, Path(__file__).resolve())
         elif install_bundle(args.archive, args.tag, args.digest, Path(os.sep)):
             print(f"Staged Home Stack {args.tag} in the MicroOS snapshot.")
         else:

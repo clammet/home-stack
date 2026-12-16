@@ -10,6 +10,9 @@ let needsEnrollmentCode = false;
 let gateway;
 let certificateTimer;
 let appStatusTimer;
+let runtimeTimer;
+let runtimeStatus;
+let runtimeRequest = false;
 const appRequests = new Map();
 const fleetUnit = "pxe-fleet.service";
 const diagnosticButtons = [...byId("diagnostic-buttons").querySelectorAll("button")];
@@ -47,6 +50,8 @@ async function api(path, body) {
 function showSignIn(registered) {
   clearTimeout(certificateTimer);
   clearTimeout(appStatusTimer);
+  clearTimeout(runtimeTimer);
+  runtimeStatus = null;
   gateway = null;
   byId("dashboard").hidden = true;
   byId("account").hidden = true;
@@ -57,6 +62,7 @@ function showSignIn(registered) {
   byId("code").value = "";
   message("app-message");
   message("maintenance-message");
+  message("runtime-update-message");
   byId("auth-heading").textContent = registered ? "Sign in to Home Stack" : "Set up your passkey";
   byId("auth-description").textContent = registered
     ? "Use the passkey you registered for this dashboard."
@@ -79,6 +85,7 @@ function showDashboard() {
   for (const id of ["overview", "maintenance-panel", "diagnostics-panel"]) byId(id).hidden = setupOnly;
   if (setupOnly) byId("hostname").textContent = "Local certificate setup";
   message("message");
+  if (!setupOnly) refreshRuntimeUpdate();
   refresh();
 }
 
@@ -284,6 +291,59 @@ function renderStatus(status) {
   const rows = Object.entries(status.actions);
   list("maintenance", rows.map(([key, unit]) => serviceEntry(key, unit, units[unit])), "No maintenance services found.");
 }
+
+function renderRuntimeUpdate() {
+  const {current, latest, available, busy, installer, install} = runtimeStatus || {};
+  const phase = install?.phase;
+  const waiting = busy || phase === "rebooting";
+  byId("runtime-version").textContent = runtimeStatus ? "Running " + (current || "a provisioned build") : "";
+  byId("runtime-check").disabled = runtimeRequest || waiting;
+  const button = byId("runtime-install");
+  button.hidden = !available || !installer || waiting;
+  button.disabled = runtimeRequest;
+  const progress = {
+    queued: "Queued Home Stack " + install?.tag + " for installation.",
+    installing: "Installing Home Stack " + install?.tag + "…",
+    staged: "Home Stack " + install?.tag + " is staged.",
+    rebooting: "Home Stack " + install?.tag + " is staged. Sign in again after the reboot.",
+  };
+  const result = available ? "Home Stack " + latest + " is available."
+    : latest ? "Home Stack is up to date." : "";
+  message("runtime-update-message", install?.error ? [result, install.error].filter(Boolean).join(" ")
+    : progress[phase] || result);
+}
+
+async function refreshRuntimeUpdate(body) {
+  if (runtimeRequest || setupOnly || byId("dashboard").hidden) return;
+  clearTimeout(runtimeTimer);
+  runtimeRequest = true;
+  renderRuntimeUpdate();
+  if (body?.action === "check") message("runtime-update-message", "Checking for Home Stack updates…");
+  let error;
+  try {
+    const status = await api("/api/runtime-update", body);
+    if (!byId("dashboard").hidden) runtimeStatus = status;
+  } catch (failure) {
+    error = failure.message;
+  } finally {
+    runtimeRequest = false;
+    if (!byId("dashboard").hidden) {
+      renderRuntimeUpdate();
+      if (error) message("runtime-update-message", error);
+      if (runtimeStatus?.busy && runtimeStatus.install?.phase !== "rebooting") {
+        runtimeTimer = setTimeout(refreshRuntimeUpdate, 3000);
+      }
+    }
+  }
+}
+
+byId("runtime-check").addEventListener("click", () => refreshRuntimeUpdate({action: "check"}));
+byId("runtime-install").addEventListener("click", () => {
+  const tag = runtimeStatus?.latest;
+  if (tag && window.confirm("Install Home Stack " + tag + " and reboot the appliance?")) {
+    refreshRuntimeUpdate({action: "install", tag});
+  }
+});
 
 function serviceEntry(key, unit, state) {
   const row = element("div", undefined, "entry service-row");

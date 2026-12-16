@@ -25,7 +25,7 @@ A per-app check queues behind other Home Stack maintenance and runs even if the 
 
 ## Deploy changes to Home Stack
 
-Use `update-appliance.py` to install a tagged Home Stack release, including changes to the dashboard and its update controls. The release activates when the Pi boots into the staged snapshot. The dashboard's maintenance buttons continue to manage application images and MicroOS packages. [Home Stack runtime updates](runtime-updates.md)
+In **Maintenance → Home Stack runtime**, select **Check for updates** to compare the running runtime with the latest published release. Select **Install and reboot** to activate the release in a new MicroOS snapshot. Application image updates and **Update MicroOS** have their own controls. [Home Stack runtime updates](runtime-updates.md)
 
 ## Use a LAN subdomain gateway
 

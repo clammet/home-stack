@@ -8,10 +8,12 @@ import subprocess
 import sys
 
 if __package__:
+    from . import runtime_update
     from .controller import APP_CONTROL_ACTIONS, CONFIG, ROOT
     from .storage import StorageUnavailable, child_path
     from .web import appliance_ipv4, web_endpoints
 else:
+    import runtime_update
     from controller import APP_CONTROL_ACTIONS, CONFIG, ROOT
     from storage import StorageUnavailable, child_path
     from web import appliance_ipv4, web_endpoints
@@ -137,7 +139,45 @@ def diagnostic(name, units):
     return 200, {"readings": readings}
 
 
+def runtime_release(request):
+    action, _, tag = request.partition(":")
+    if action not in ("status", "check", "install") or (action == "install") != bool(tag):
+        return 404, {"error": "Unknown runtime update action."}
+    unit = runtime_update.UNIT
+    state = units_status([unit]).get(unit, {})
+    busy = state.get("Job", "0") not in ("", "0") or state.get("ActiveState") in ("activating", "active", "deactivating")
+    if action != "status" and busy:
+        return 409, {"error": "A Home Stack runtime update is already running."}
+    if action == "check":
+        try:
+            runtime_update.check()
+        except ValueError as error:
+            return 503, {"error": str(error)}
+        except OSError:
+            return 503, {"error": "Could not reach GitHub to check for Home Stack updates."}
+    if action == "install":
+        if state.get("LoadState") != "loaded":
+            return 503, {"error": "The Home Stack runtime installer service is unavailable."}
+        try:
+            runtime_update.prepare_install(tag)
+        except ValueError as error:
+            return 409, {"error": str(error)}
+        result = run("systemctl", "--no-ask-password", "--no-block", "start", "--", unit)
+        if result.returncode:
+            error = "Could not start the Home Stack runtime installer. See Maintenance journal."
+            runtime_update.record(tag, "failed", error)
+            return 503, {"error": error}
+        return 202, {**runtime_update.status(), "busy": True, "installer": True}
+    status = runtime_update.status()
+    install = status["install"]
+    if not busy and install.get("phase") in ("queued", "installing"):
+        status["install"] = dict(install, phase="failed", error="The runtime installer stopped. See Maintenance journal.")
+    return 200, {**status, "busy": busy, "installer": state.get("LoadState") == "loaded"}
+
+
 def dispatch(request, config, fleet, settings=None):
+    if request.startswith("runtime-update:"):
+        return runtime_release(request.removeprefix("runtime-update:"))
     if request.startswith("proxy:") and settings and settings.get("proxy"):
         if __package__:
             from .proxy import operation
@@ -159,7 +199,7 @@ def dispatch(request, config, fleet, settings=None):
         return 200, overview(config, actions, app_updates, app_controls, services)
     kind, _, key = request.partition(":")
     if kind == "diagnostic":
-        return diagnostic(key, [*services, "health-checker.service"])
+        return diagnostic(key, [*services, "health-checker.service", runtime_update.UNIT])
     command = "start"
     name = key
     if kind == "app-control":
@@ -200,6 +240,10 @@ def main():
         operation = request[:-1].decode("ascii")
         if operation.startswith(("app-control:", "app-update:")):
             with open("/run/home-stack-dashboard-apps.lock", "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                status, body = dispatch(operation, config, settings["fleet"], settings)
+        elif operation.startswith(("runtime-update:check", "runtime-update:install:")):
+            with open(runtime_update.STATE.with_suffix(".lock"), "a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 status, body = dispatch(operation, config, settings["fleet"], settings)
         else:

@@ -91,6 +91,19 @@
       </section>
       <section id="maintenance-panel" class="panel" aria-labelledby="maintenance-heading">
         <h2 id="maintenance-heading">Maintenance</h2>
+        <div id="runtime-update" class="entry">
+          <div class="service-row">
+            <div>
+              <h3>Home Stack runtime</h3>
+              <p id="runtime-version"></p>
+            </div>
+            <div class="button-row">
+              <button id="runtime-check" type="button" aria-label="Check for Home Stack updates" disabled>Check for updates</button>
+              <button id="runtime-install" type="button" class="primary" hidden>Install and reboot</button>
+            </div>
+          </div>
+          <p id="runtime-update-message" class="message" role="status" hidden></p>
+        </div>
         <div id="maintenance"></div>
         <p id="maintenance-message" class="message" role="status" hidden></p>
       </section>

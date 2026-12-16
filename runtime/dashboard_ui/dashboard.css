@@ -87,6 +87,7 @@ button:disabled { opacity: .58; cursor: default; }
 .entry + .entry { border-top: 1px solid var(--line); }
 .entry:first-child { padding-top: 0; }
 .entry:last-child { padding-bottom: 0; }
+#runtime-update { border-bottom: 1px solid var(--line); margin-bottom: .75rem; }
 .app-heading, .service-row { flex-wrap: wrap; }
 .details, .message { margin-top: .5rem; }
 .badge { color: var(--muted); font-size: .83rem; font-weight: 650; }

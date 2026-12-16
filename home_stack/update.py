@@ -26,15 +26,12 @@ if [ -f "$2" ]; then cat "$2"; else printf '%s\\n' '{}'; fi
 """
 
 STAGE = """umask 077
-exec 9>"$1"
-flock --exclusive 9
-work=$(mktemp -d "$2/.home-stack-runtime.XXXXXX")
+work=$(mktemp -d "$1/.home-stack-runtime.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 cat > "$work/runtime.tar.gz"
-printf '%s\\n' "$3" > "$work/install.py"
-transactional-update --non-interactive --continue --drop-if-no-change run \\
-    python3 -B "$work/install.py" install "$work/runtime.tar.gz" "$4" "$5"
-if [ "$6" = yes ]; then
+printf '%s\\n' "$2" > "$work/install.py"
+python3 -B "$work/install.py" stage "$work/runtime.tar.gz" "$3" "$4"
+if [ "$5" = yes ]; then
     systemd-run --unit=home-stack-runtime-reboot --on-active=5s systemctl reboot
 fi
 """
@@ -89,7 +86,7 @@ def update(args):
         runtime_bundle.read_bundle(archive, tag, digest)
         installer = Path(runtime_bundle.__file__).read_text()
         command = shlex.join(["bash", "-eu", "-c", STAGE, "home-stack-release-update",
-                              str(PI_ROOT / runtime_bundle.LOCK), str(PI_ROOT / "root"), installer,
+                              str(PI_ROOT / "root"), installer,
                               tag, digest, "yes" if args.reboot else "no"])
         with archive.open("rb") as stream:
             subprocess.run([*ssh, command], stdin=stream, check=True)

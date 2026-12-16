@@ -228,11 +228,15 @@ class SetupBoundaryTests(unittest.TestCase):
                 self.assertEqual(request(backend, host, "/api/app-update", {"name": "ha"}, settings["origin"])[0], 401)
                 control = {"name": "pxe-fleet.service", "action": "restart"}
                 self.assertEqual(request(backend, host, "/api/app-control", control, settings["origin"])[0], 401)
+                release = {"action": "install", "tag": "v1.3.0"}
+                self.assertEqual(request(backend, host, "/api/runtime-update")[0], 401)
+                self.assertEqual(request(backend, host, "/api/runtime-update", release, settings["origin"])[0], 401)
                 self.assertEqual(request(port, local, "/api/enrollment-code", {}, settings["origin"])[0], 403)
                 self.assertEqual(request(port, local, "/api/proxy/request", {"agree": True}, "https://evil.test")[0], 403)
-                for path in ("/api/status", "/api/auth-export"):
+                for path in ("/api/status", "/api/auth-export", "/api/runtime-update"):
                     self.assertEqual(request(port, local, path)[0], 404)
-                for path in ("/api/action", "/api/app-update", "/api/app-control", "/api/proxy/routes", "/api/passkey/begin"):
+                for path in ("/api/action", "/api/app-update", "/api/app-control", "/api/runtime-update",
+                             "/api/proxy/routes", "/api/passkey/begin"):
                     self.assertEqual(request(port, local, path, {}, "http://" + local)[0], 404)
                 operation.assert_not_called()
                 self.assertEqual(json.loads(request(port, local, "/api/proxy")[1])["key"], "proxy:certificate")
@@ -252,6 +256,11 @@ class SetupBoundaryTests(unittest.TestCase):
                     self.assertEqual(request(backend, host, "/api/app-control", invalid, settings["origin"])[0], 400)
                     response = request(backend, host, "/api/app-control", control, settings["origin"])
                     self.assertEqual(json.loads(response[1]), {"key": "app-control:restart:pxe-fleet.service"})
+                    self.assertEqual(request(backend, host, "/api/runtime-update", release, "https://evil.test")[0], 403)
+                    invalid = dict(release, tag="v1.3.0/status")
+                    self.assertEqual(request(backend, host, "/api/runtime-update", invalid, settings["origin"])[0], 400)
+                    response = request(backend, host, "/api/runtime-update", release, settings["origin"])
+                    self.assertEqual(json.loads(response[1]), {"key": "runtime-update:install:v1.3.0"})
 
 
 class Echo(BaseHTTPRequestHandler):

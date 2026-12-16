@@ -295,6 +295,18 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, auth.settings, [("Content-Disposition", 'attachment; filename="dashboard-auth.json"')])
         elif self.command == "GET" and path == "/api/status":
             self.operation("status")
+        elif path == "/api/runtime-update":
+            if self.command == "GET":
+                self.operation("runtime-update:status")
+            elif data.get("action") == "check":
+                self.operation("runtime-update:check")
+            elif data.get("action") == "install":
+                tag = data.get("tag")
+                if not isinstance(tag, str) or len(tag) > 40 or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+                    raise RequestError(400, "Invalid Home Stack release version.")
+                self.operation("runtime-update:install:" + tag)
+            else:
+                raise RequestError(400, "Invalid runtime update action.")
         elif self.command == "POST" and path in ("/api/app-update", "/api/app-control"):
             name = data.get("name")
             fleet = path == "/api/app-control" and name == "pxe-fleet.service"
