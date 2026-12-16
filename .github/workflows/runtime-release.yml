@@ -2,32 +2,84 @@ name: Home Stack runtime release
 
 on:
   push:
+    branches: [main]
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
 
 concurrency:
-  group: runtime-release-${{ github.ref }}
-  cancel-in-progress: false
+  group: runtime-release
+  queue: max
+
+defaults:
+  run:
+    shell: bash
 
 permissions:
   contents: write
 
 jobs:
   release:
+    if: ${{ !github.event.deleted }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - name: Select release version
+        id: version
+        run: |
+          version_pattern='^v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$'
+          highest_version() {
+            git tag --sort=-version:refname "$@" | awk -v pattern="$version_pattern" '$0 ~ pattern && !found { print; found = 1 }'
+          }
+          latest=$(highest_version)
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tag=$GITHUB_REF_NAME
+          else
+            tag=$(highest_version --points-at HEAD)
+            if [[ -z "$tag" ]]; then
+              if [[ -z "$latest" ]]; then
+                tag=v1.0.0
+              elif git merge-base --is-ancestor HEAD "refs/tags/$latest"; then
+                echo "This commit is already included in $latest."
+                exit 0
+              else
+                tag="${latest%.*}.$((${latest##*.} + 1))"
+              fi
+            fi
+          fi
+          [[ "$tag" =~ $version_pattern ]]
+          make_latest=true
+          if [[ "$tag" != "$latest" ]] && git show-ref --verify --quiet "refs/tags/$tag"; then
+            make_latest=false
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "latest=$make_latest" >> "$GITHUB_OUTPUT"
+          echo "Selected $tag for $(git rev-parse HEAD)."
       - name: Test and package the runtime
+        if: steps.version.outputs.tag != ''
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
         run: |
           python3 -m unittest discover -s tests
-          python3 -m home_stack.runtime_bundle build --tag "$GITHUB_REF_NAME" --output dist/home-stack-runtime.tar.gz
+          python3 -m home_stack.runtime_bundle build --tag "$RELEASE_TAG" --output dist/home-stack-runtime.tar.gz
       - name: Publish the runtime archive
+        if: steps.version.outputs.tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          MAKE_LATEST: ${{ steps.version.outputs.latest }}
         run: |
-          tag=$GITHUB_REF_NAME
+          tag=$RELEASE_TAG
+          ref="refs/tags/$tag"
+          commit=$(git rev-parse HEAD)
           asset=dist/home-stack-runtime.tar.gz
+          # Reserve the version on this commit before creating a draft so a rerun reuses it.
+          if git show-ref --verify --quiet "$ref"; then
+            [[ $(git rev-parse "$ref^{commit}") == "$commit" ]]
+          else
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="$ref" -f sha="$commit" --silent
+          fi
           if draft=$(gh release view "$tag" --json isDraft --jq '.isDraft'); then
             if [[ $draft == false ]]; then
               gh release verify-asset "$tag" "$asset"
@@ -37,7 +89,7 @@ jobs:
             gh release create "$tag" --verify-tag --draft --generate-notes
           fi
           gh release upload "$tag" "$asset" --clobber
-          gh release edit "$tag" --draft=false
+          gh release edit "$tag" --draft=false --latest="$MAKE_LATEST"
           if [[ $(gh release view "$tag" --json isImmutable --jq '.isImmutable') != true ]]; then
             echo 'Enable immutable releases in repository settings before publishing runtime releases.' >&2
             exit 1

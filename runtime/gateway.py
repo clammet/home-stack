@@ -77,7 +77,8 @@ def http_server(port, host, locations):
 
 
 def https_server(port, host, target):
-    sni = f"    if ($ssl_server_name != {host}) {{ return 421; }}"
+    sni = f"""    if ($ssl_server_name != {host}) {{ return 421; }}
+    if ($host != {host}) {{ return 421; }}"""
     return f"""  server {{
     listen {port} ssl;
     server_name {host};

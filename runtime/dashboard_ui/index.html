@@ -2,124 +2,14 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Home Stack</title>
   <link rel="stylesheet" href="/dashboard.css">
-  <script src="/dashboard.js" defer></script>
+  <script type="module" src="/dashboard.js"></script>
 </head>
 <body>
-  <header class="masthead">
-    <div class="shell header-layout">
-      <a class="brand" href="/">Home Stack</a>
-      <div id="account" class="button-row" hidden>
-        <button id="export-auth" type="button">Export passkey settings</button>
-        <button id="logout" type="button">Sign out</button>
-      </div>
-    </div>
-  </header>
-  <main class="shell">
-    <section id="sign-in" class="panel sign-in" aria-labelledby="auth-heading">
-      <h1 id="auth-heading">Home Stack dashboard</h1>
-      <p id="auth-description">Checking passkey setup…</p>
-      <label id="enrollment" hidden>Private enrollment code
-        <input id="code" autocomplete="one-time-code" spellcheck="false" maxlength="20">
-      </label>
-      <button id="passkey" class="primary" type="button" hidden></button>
-      <noscript>Enable JavaScript to use passkey authentication.</noscript>
-    </section>
-    <div id="dashboard" hidden>
-      <div class="page-heading">
-        <div>
-          <h1 id="hostname">Appliance overview</h1>
-          <p id="last-checked">Waiting for a status check</p>
-        </div>
-        <button id="refresh" class="primary" type="button">Refresh status</button>
-      </div>
-      <p id="overview-message" class="notice" role="status" hidden></p>
-      <div class="grid" id="overview">
-        <section class="panel" aria-labelledby="apps-heading">
-          <h2 id="apps-heading">Applications</h2>
-          <div id="applications"></div>
-          <p id="app-message" class="message" role="status" hidden></p>
-        </section>
-        <div class="stack">
-          <section class="panel" aria-labelledby="faults-heading">
-            <h2 id="faults-heading">Recorded faults</h2>
-            <div id="faults"></div>
-          </section>
-          <section class="panel" aria-labelledby="storage-heading">
-            <h2 id="storage-heading">Bulk storage</h2>
-            <div id="storage"></div>
-          </section>
-        </div>
-      </div>
-      <section id="proxy" class="panel" aria-labelledby="proxy-heading" hidden>
-        <div class="app-heading">
-          <h2 id="proxy-heading">Web access</h2>
-          <span id="proxy-status"></span>
-        </div>
-        <div id="certificate"></div>
-        <div class="button-row details">
-          <button id="test-cert" type="button">Test validation</button>
-          <button id="request-cert" type="button">Request certificate</button>
-        </div>
-        <p id="certificate-message" class="message" role="status" hidden></p>
-        <div id="setup" class="entry" hidden>
-          <h3>Dashboard access</h3>
-          <p>Open <a id="dashboard-link"></a> on the LAN once the certificate is ready.</p>
-          <p id="enrollment-help" hidden>Use this code to register the first passkey. Keep it private.</p>
-          <code id="setup-code"></code>
-        </div>
-        <div id="public" hidden>
-          <h3 id="public-heading">Public routes</h3>
-          <p>Enabled routes are public and share one browser origin. Each app must handle its own authentication.</p>
-          <div id="routes"></div>
-          <form id="add-route" class="button-row">
-            <label>Path prefix<input id="prefix" required maxlength="128" placeholder="/media" spellcheck="false"></label>
-            <label>Application<select id="target" required></select></label>
-            <label class="checkbox"><input type="checkbox" id="strip" checked> Strip prefix</label>
-            <button type="submit">Add disabled route</button>
-          </form>
-          <p class="details">Strip the prefix for an app served at its root. Use / alone for an app that needs the whole hostname.</p>
-          <p id="route-message" class="message" role="status" hidden></p>
-        </div>
-        <div id="service-access" hidden>
-          <h3>Service access</h3>
-          <div id="service-routes"></div>
-          <p id="service-message" class="message" role="status" hidden></p>
-        </div>
-      </section>
-      <section id="maintenance-panel" class="panel" aria-labelledby="maintenance-heading">
-        <h2 id="maintenance-heading">Maintenance</h2>
-        <div id="runtime-update" class="entry">
-          <div class="service-row">
-            <div>
-              <h3>Home Stack runtime</h3>
-              <p id="runtime-version"></p>
-            </div>
-            <div class="button-row">
-              <button id="runtime-check" type="button" aria-label="Check for Home Stack updates" disabled>Check for updates</button>
-              <button id="runtime-install" type="button" class="primary" hidden>Install and reboot</button>
-            </div>
-          </div>
-          <p id="runtime-update-message" class="message" role="status" hidden></p>
-        </div>
-        <div id="maintenance"></div>
-        <p id="maintenance-message" class="message" role="status" hidden></p>
-      </section>
-      <section id="diagnostics-panel" class="panel" aria-labelledby="diagnostics-heading">
-        <h2 id="diagnostics-heading">Diagnostics</h2>
-        <div id="diagnostic-buttons" class="button-row">
-          <button type="button" data-diagnostic="host">Host and disks</button>
-          <button type="button" data-diagnostic="containers">Containers</button>
-          <button type="button" data-diagnostic="network">Network</button>
-          <button type="button" data-diagnostic="timers">Scheduled jobs</button>
-          <button type="button" data-diagnostic="journal">Maintenance journal</button>
-        </div>
-        <div id="diagnostics" aria-live="polite"></div>
-      </section>
-    </div>
-    <p id="message" class="notice" role="status" hidden></p>
-  </main>
+  <div id="root"><div class="loading" role="status">Connecting to Home Stack…</div></div>
+  <div id="notice" role="status" aria-live="polite"></div>
+  <noscript>Enable JavaScript to use Home Stack and sign in with a passkey.</noscript>
 </body>
 </html>

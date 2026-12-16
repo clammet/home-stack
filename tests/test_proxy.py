@@ -226,6 +226,8 @@ class SetupBoundaryTests(unittest.TestCase):
                 self.assertEqual(request(backend, host, "/api/proxy")[0], 401)
                 self.assertEqual(request(backend, host, "/api/proxy/routes", {}, settings["origin"])[0], 401)
                 self.assertEqual(request(backend, host, "/api/app-update", {"name": "ha"}, settings["origin"])[0], 401)
+                for path in ("/api/app-save", "/api/app-journal"):
+                    self.assertEqual(request(backend, host, path, {}, settings["origin"])[0], 401)
                 control = {"name": "pxe-fleet.service", "action": "restart"}
                 self.assertEqual(request(backend, host, "/api/app-control", control, settings["origin"])[0], 401)
                 release = {"action": "install", "tag": "v1.3.0"}
@@ -235,7 +237,7 @@ class SetupBoundaryTests(unittest.TestCase):
                 self.assertEqual(request(port, local, "/api/proxy/request", {"agree": True}, "https://evil.test")[0], 403)
                 for path in ("/api/status", "/api/auth-export", "/api/runtime-update"):
                     self.assertEqual(request(port, local, path)[0], 404)
-                for path in ("/api/action", "/api/app-update", "/api/app-control", "/api/runtime-update",
+                for path in ("/api/action", "/api/app-update", "/api/app-control", "/api/app-save", "/api/app-journal", "/api/runtime-update",
                              "/api/proxy/routes", "/api/passkey/begin"):
                     self.assertEqual(request(port, local, path, {}, "http://" + local)[0], 404)
                 operation.assert_not_called()
@@ -276,6 +278,40 @@ class Echo(BaseHTTPRequestHandler):
 @unittest.skipUnless(shutil.which("nginx") and shutil.which("openssl") and os.geteuid() != 0,
                      "requires nginx and OpenSSL as a non-root user")
 class NginxIntegrationTests(unittest.TestCase):
+    def test_gateway_checks_both_host_and_sni_and_keeps_dashboard_off_wan(self):
+        from runtime import gateway
+        with tempfile.TemporaryDirectory() as tmp, serving(ThreadingHTTPServer(("127.0.0.1", 0), Echo)) as echo:
+            lan, wan, http, acme = (free_port() for _ in range(4))
+            dashboard, app = "dashboard.example.net", "media.example.net"
+            settings = {"origin": "https://" + dashboard, "port": echo.server_port,
+                        "proxy": {"hosts": {"media": [app]}, "wan_port": wan, "http_port": acme}}
+            targets = {"media": f"http://127.0.0.1:{echo.server_port}"}
+            services = gateway.access(settings, targets, {})
+            services["media"]["wan"] = True
+            chain = Path(tmp, "fullchain.pem")
+            proxy.run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj",
+                      "/CN=" + app, "-keyout", str(chain.with_name("privkey.pem")), "-out", str(chain))
+            servers = gateway.nginx_servers(settings, targets, services, chain, True, "test")
+            local = servers.replace("listen 443 ", f"listen {lan} ")
+            local = local.replace("listen 80 ", f"listen {http} ").replace("listen 80;", f"listen {http};")
+            nginx = proxy.nginx_config_with_servers(local.replace("listen ", "listen 127.0.0.1:"))
+            Path(tmp, "nginx.conf").write_text(nginx)
+            process = subprocess.Popen(["nginx", "-e", "stderr", "-p", tmp + "/", "-c", "nginx.conf",
+                                        "-g", "daemon off;"], stderr=subprocess.PIPE)
+            try:
+                proxy.await_generation(acme, "test")
+                for port, name in ((lan, app), (lan, dashboard), (wan, app)):
+                    self.assertEqual(request(port, name, "/", tls_name=name)[0], 200)
+                    self.assertIn(request(port, "unknown.example.net", "/", tls_name=name)[0], (404, 421))
+                self.assertEqual(request(lan, app, "/", tls_name=dashboard)[0], 421)
+                with self.assertRaises(ssl.SSLError):
+                    request(wan, dashboard, "/", tls_name=dashboard)
+            finally:
+                process.terminate()
+                _, errors = process.communicate(timeout=5)
+                if process.returncode:
+                    self.fail(errors.decode())
+
     def test_bootstrap_tls_route_boundaries_and_live_disable(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(proxy, "STATE", Path(tmp)), \
                 serving(ThreadingHTTPServer(("127.0.0.1", 0), Echo)) as echo:

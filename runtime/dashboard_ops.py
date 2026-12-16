@@ -4,18 +4,19 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 
 if __package__:
-    from . import runtime_update
-    from .controller import APP_CONTROL_ACTIONS, CONFIG, ROOT
-    from .storage import StorageUnavailable, child_path
+    from . import dashboard_apps, runtime_update
+    from .controller import APP_CONTROL_ACTIONS, CONFIG, MAINTENANCE_LOCK, ROOT, STOPPED_APPS, atomic_json
+    from .storage import POOL_ROOT, StorageUnavailable, child_path
     from .web import appliance_ipv4, web_endpoints
 else:
-    import runtime_update
-    from controller import APP_CONTROL_ACTIONS, CONFIG, ROOT
-    from storage import StorageUnavailable, child_path
+    import dashboard_apps, runtime_update
+    from controller import APP_CONTROL_ACTIONS, CONFIG, MAINTENANCE_LOCK, ROOT, STOPPED_APPS, atomic_json
+    from storage import POOL_ROOT, StorageUnavailable, child_path
     from web import appliance_ipv4, web_endpoints
 
 MAINTENANCE = {
@@ -44,7 +45,54 @@ def units_status(units):
     return states
 
 
+def cpu_sample():
+    try:
+        with Path(os.sep, "proc", "stat").open() as stream:
+            counters = list(map(int, stream.readline().split()[1:9]))
+        return sum(counters), counters[3] + counters[4]
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def resources(start, report):
+    proc = Path(os.sep, "proc")
+    data = {"cores": os.cpu_count(), "disks": {}}
+    end = cpu_sample()
+    if start and end and end[0] > start[0]:
+        data["cpu"] = max(0, min(100, round(100 * (1 - (end[1] - start[1]) / (end[0] - start[0])))))
+    try:
+        data["uptime"] = int(float((proc / "uptime").read_text().split()[0]))
+        memory = {k: int(v.split()[0]) * 1024 for k, v in
+                  (line.split(":", 1) for line in (proc / "meminfo").read_text().splitlines())}
+        data["memory"] = {"total": memory["MemTotal"], "used": memory["MemTotal"] - memory["MemAvailable"]}
+    except (OSError, ValueError, KeyError, IndexError):
+        pass
+    disks = {"system": ROOT}
+    for name, state in (report or {}).get("storage", {}).items():
+        if state == "mounted":
+            disks[name] = POOL_ROOT / name
+    for name, path in disks.items():
+        try:
+            usage = shutil.disk_usage(path)
+            data["disks"][name] = {"total": usage.total, "used": usage.used}
+        except OSError:
+            continue
+    return data
+
+
+def fleet_image():
+    # Older provisioned appliances also encode the optional reference in the loader.
+    try:
+        for line in CONFIG.with_name("pxe-fleet-load-image.sh").read_text().splitlines():
+            if line.startswith("reference="):
+                return line.split("=", 1)[1]
+    except OSError:
+        pass
+    return None
+
+
 def overview(config, actions, app_updates, app_controls, services):
+    start = cpu_sample()
     units = units_status(services)
     try:
         result = run(sys.executable, str(CONFIG.with_name("controller.py")), "status", "--no-wait", timeout=30)
@@ -52,8 +100,22 @@ def overview(config, actions, app_updates, app_controls, services):
         report, message = None, "The app health check timed out."
     else:
         report, message = status_report(result)
-    return {"hostname": config["hostname"], "report": report, "message": message,
-            "app_links": app_links(config, report) if report else {},
+    try:
+        address = appliance_ipv4(config["network"])
+    except OSError:
+        address = None
+    direct = set()
+    if "gateway_hosts" in config:
+        if __package__:
+            from . import proxy
+        else:
+            import proxy
+        direct = proxy.direct_services(config)
+    return {"hostname": config["hostname"], "address": address, "report": report, "message": message,
+            "resources": resources(start, report), "pools": dashboard_apps.pools(config),
+            "applications": {a["name"]: dashboard_apps.describe(a) for a in config["apps"] if a["enabled"]},
+            "fleet_image": fleet_image() if FLEET_UNIT in app_controls else None,
+            "app_links": app_links(config, report, direct) if report else {},
             "actions": actions, "app_updates": app_updates, "app_controls": app_controls, "units": units}
 
 
@@ -73,7 +135,7 @@ def opencloud_url(name, generation):
     return None
 
 
-def app_links(config, report):
+def app_links(config, report, direct=()):
     endpoints = web_endpoints(config["apps"])
     try:
         lan_host = appliance_ipv4(config["network"])
@@ -88,7 +150,9 @@ def app_links(config, report):
         if "gateway_hosts" in config:
             if names := config["gateway_hosts"].get(name):
                 links[name] = f"https://{names[0]}{WEB_PATHS.get(kind, '/')}"
-            continue
+                continue
+            if name not in direct:
+                continue
         if kind == "opencloud":
             url = opencloud_url(name, status["active"]["data"])
             if url:
@@ -175,7 +239,48 @@ def runtime_release(request):
     return 200, {**status, "busy": busy, "installer": state.get("LoadState") == "loaded"}
 
 
+def save_application(data, settings):
+    # Queue under the same lock the controller takes before reading config.
+    with MAINTENANCE_LOCK.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 409, {"error": "The controller is busy. Try saving again after maintenance."}
+        config = json.loads(CONFIG.read_text())
+        try:
+            candidate, job = dashboard_apps.change(config, settings, data, ROOT)
+        except dashboard_apps.StaleSettings as error:
+            return 409, {"error": str(error)}
+        except ValueError as error:
+            return 400, {"error": str(error)}
+        name = data["name"]
+        if candidate == config:
+            return 200, {"saved": False}
+        if "gateway_hosts" in config and web_endpoints(candidate["apps"]) != web_endpoints(config["apps"]):
+            # Install default-deny rules before the new port can be published.
+            if __package__:
+                from . import proxy
+            else:
+                import proxy
+            proxy.register_web_app(settings, candidate, name)
+        else:
+            atomic_json(CONFIG, candidate)
+        if not job or (STOPPED_APPS / name).exists():
+            return 200, {"saved": True, "pending": bool(job)}
+        request = f"app-update:{name}" if job == "update" else f"app-control:{job}:{name}"
+        try:
+            code, body = dispatch(request, candidate, settings["fleet"], settings)
+        except (OSError, subprocess.SubprocessError):
+            code = 503
+        if code != 202:
+            return 200, {"saved": True, "warning": "Settings saved. Could not queue the job. " +
+                         ("Check for updates manually." if job == "update" else "Start or restart the application.")}
+        return code, {"saved": True, "job": job, **body}
+
+
 def dispatch(request, config, fleet, settings=None):
+    if request.startswith("app-save:") and settings:
+        return save_application(json.loads(request.partition(":")[2]), settings)
     if request.startswith("runtime-update:"):
         return runtime_release(request.removeprefix("runtime-update:"))
     if request.startswith("proxy:") and settings and settings.get("proxy"):
@@ -193,6 +298,8 @@ def dispatch(request, config, fleet, settings=None):
                     for name in app_updates}
     if fleet:
         app_controls[FLEET_UNIT] = dict.fromkeys(APP_CONTROL_ACTIONS, FLEET_UNIT)
+        if fleet_image():
+            app_updates[FLEET_UNIT] = FLEET_UNIT
     controlled_units = dict.fromkeys(unit for controls in app_controls.values() for unit in controls.values())
     services = [*actions.values(), *app_updates.values(), *controlled_units]
     if request == "status":
@@ -200,6 +307,11 @@ def dispatch(request, config, fleet, settings=None):
     kind, _, key = request.partition(":")
     if kind == "diagnostic":
         return diagnostic(key, [*services, "health-checker.service", runtime_update.UNIT])
+    if kind == "app-journal" and key in app_controls:
+        jobs = list(dict.fromkeys(app_controls[key].values()))
+        if key in app_updates and app_updates[key] not in jobs:
+            jobs.append(app_updates[key])
+        return diagnostic("journal", jobs)
     command = "start"
     name = key
     if kind == "app-control":
@@ -210,6 +322,8 @@ def dispatch(request, config, fleet, settings=None):
     else:
         unit = {"action": actions, "app-update": app_updates}.get(kind, {}).get(key)
     if unit:
+        if kind == "app-update" and key == FLEET_UNIT:
+            command = "restart"
         if kind in ("app-control", "app-update"):
             controls = set(app_controls[name].values())
             jobs = controls | ({app_updates[name]} if name in app_updates else set())
@@ -235,20 +349,19 @@ def main():
     if len(request) > limit or not request.endswith(b"\n"):
         return
     try:
-        config = json.loads(CONFIG.read_text())
         settings = json.loads(Path(sys.argv[1]).read_text())
         operation = request[:-1].decode("ascii")
-        if operation.startswith(("app-control:", "app-update:")):
+        if operation.startswith(("app-control:", "app-update:", "app-save:", "proxy:apply:")):
             with open("/run/home-stack-dashboard-apps.lock", "a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                status, body = dispatch(operation, config, settings["fleet"], settings)
+                status, body = dispatch(operation, json.loads(CONFIG.read_text()), settings["fleet"], settings)
         elif operation.startswith(("runtime-update:check", "runtime-update:install:")):
             with open(runtime_update.STATE.with_suffix(".lock"), "a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                status, body = dispatch(operation, config, settings["fleet"], settings)
+                status, body = dispatch(operation, json.loads(CONFIG.read_text()), settings["fleet"], settings)
         else:
-            status, body = dispatch(operation, config, settings["fleet"], settings)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
+            status, body = dispatch(operation, json.loads(CONFIG.read_text()), settings["fleet"], settings)
+    except (OSError, ValueError, subprocess.SubprocessError):
         status, body = 503, {"error": "The appliance diagnostics command failed or timed out."}
     print(json.dumps({"status": status, "body": body}))
 

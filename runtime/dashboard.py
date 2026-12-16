@@ -34,7 +34,11 @@ MAX_REPLY = 1024 * 1024
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/dashboard.css": ("dashboard.css", "text/css; charset=utf-8"),
-    "/dashboard.js": ("dashboard.js", "text/javascript; charset=utf-8"),
+    **{"/" + name: (name, "text/javascript; charset=utf-8")
+       for name in ("dashboard.js", "ui.js", "apps.js", "access.js")},
+    "/lucide.svg": ("lucide.svg", "image/svg+xml"),
+    "/inter.woff2": ("inter.woff2", "font/woff2"),
+    "/licenses.txt": ("licenses.txt", "text/plain; charset=utf-8"),
 }
 FLEET_ROUTES = {
     "/": "text/html",
@@ -201,7 +205,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; "
                          "connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
-                         + ("; img-src 'self'" if images else ""))
+                         + ("; img-src 'self'; font-src 'self'" if images else ""))
         for key, value in headers:
             self.send_header(key, value)
         self.end_headers()
@@ -257,7 +261,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "GET":
             if path in self.server.assets:
                 payload, mime = self.server.assets[path]
-                self.reply(200, payload, mime)
+                self.reply(200, payload, mime, images=True)
                 return
             if path == "/api/session":
                 self.send_json(200, {"authenticated": not self.server.setup_only and auth.signed_in(token),
@@ -307,13 +311,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.operation("runtime-update:install:" + tag)
             else:
                 raise RequestError(400, "Invalid runtime update action.")
-        elif self.command == "POST" and path in ("/api/app-update", "/api/app-control"):
+        elif self.command == "POST" and path == "/api/app-save":
+            self.operation("app-save:" + json.dumps(data, separators=(",", ":")))
+        elif self.command == "POST" and path in ("/api/app-update", "/api/app-control", "/api/app-journal"):
             name = data.get("name")
-            fleet = path == "/api/app-control" and name == "pxe-fleet.service"
+            fleet = name == "pxe-fleet.service"
             if not fleet and (not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,39}", name)):
                 raise RequestError(400, "Invalid application name.")
-            if path == "/api/app-update":
-                self.operation("app-update:" + name)
+            if path != "/api/app-control":
+                self.operation(path.removeprefix("/api/") + ":" + name)
             else:
                 action = data.get("action")
                 if action not in ("start", "stop", "restart"):

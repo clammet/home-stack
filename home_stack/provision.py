@@ -10,9 +10,10 @@ from .config import proxy_listeners
 from .pxe_fleet import (FLEET_ARCHIVE, FLEET_IMAGE, THERMOSTAT_PACKAGE, THERMOSTAT_SERVER_IP, fleet_quadlet,
                         fleet_ports, fleet_spec, load_image_script, serial_suffix, thermostat_toml)
 from . import runtime_bundle
+from runtime.applications import environment, environment_files, host_bindings
 from runtime.dashboard_config import TLS_CERTIFICATE, TLS_KEY
 from runtime.gateway import hostnames
-from runtime.images import deployment_name, image_references, jellyfin_ports, transmission_ports
+from runtime.images import deployment_name, image_references
 from runtime.storage import POOL_ROOT, POOL_UUID_KEYS, mount_unit
 
 RUNTIME = Path(__file__).resolve().parents[1] / "runtime" / "controller.py"
@@ -23,49 +24,6 @@ def write(root, name, content, mode=0o600):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content)
     path.chmod(mode)
-
-
-def environment(config, app):
-    env = dict(app["environment"], TZ=config["timezone"])
-    if app["kind"] == "pihole":
-        p = app["settings"]
-        env.update({
-            "FTLCONF_webserver_api_password": p["admin_password"],
-            "FTLCONF_webserver_port": "80", "FTLCONF_dns_listeningMode": "ALL",
-            "FTLCONF_dns_upstreams": ";".join(p["upstream_dns"]),
-            "FTLCONF_dns_dnssec": str(p["dnssec"]).lower(),
-            "FTLCONF_dns_domainNeeded": str(p["domain_needed"]).lower(),
-            "FTLCONF_dns_cache_optimizer": str(p["cache_optimizer"]),
-            "FTLCONF_webserver_session_timeout": str(p["web_session_timeout"]),
-            "FTLCONF_dns_hosts": ";".join(["192.0.2.1 home-stack-health.test"] + p["local_records"]),
-            "FTLCONF_dns_queryLogging": "false", "FTLCONF_misc_privacylevel": "3",
-            "FTLCONF_database_maxDBdays": "0", "FTLCONF_database_DBimport": "false",
-            "FTLCONF_database_forceDisk": "false", "FTLCONF_files_database": "/dev/shm/pihole-FTL.db",
-            "FTLCONF_webserver_session_restore": "false", "TAIL_FTL_LOG": "0",
-            "FTLCONF_ntp_ipv4_active": "false", "FTLCONF_ntp_ipv6_active": "false",
-            "FTLCONF_ntp_sync_active": "false",
-        })
-        dnsmasq_lines = ["hostsdir=/run/home-stack-dns"] if "gateway_dns_names" in config else []
-        if forwarding := p.get("conditional_forwarding"):
-            servers = [f"true,{network},{forwarding['server']}" for network in forwarding["networks"]]
-            servers[0] += "," + forwarding["domain"]
-            env["FTLCONF_dns_revServers"] = ";".join(servers)
-            if p["dnssec"] and forwarding.get("unsigned_local_zone", False):
-                dnsmasq_lines.append("trust-anchor=" + forwarding["domain"])
-        if dnsmasq_lines:
-            env["FTLCONF_misc_dnsmasq_lines"] = ";".join(dnsmasq_lines)
-    if app["kind"] == "immich":
-        env.update(DB_HOSTNAME="database", DB_PORT="5432", DB_USERNAME="postgres",
-                   DB_DATABASE_NAME="immich", REDIS_HOSTNAME="redis", REDIS_PORT="6379")
-        if app["settings"]["config_file"] is not None:
-            env["IMMICH_CONFIG_FILE"] = "/config/" + app["settings"]["config_file"]
-    if app["kind"] == "opencloud":
-        env.update(OC_CONFIG_DIR="/etc/opencloud", OC_BASE_DATA_PATH="/var/lib/opencloud",
-                   PROXY_HTTP_ADDR="0.0.0.0:9200", IDM_CREATE_DEMO_USERS="false",
-                   PROXY_TLS=str(app["settings"]["proxy_tls"]).lower(),
-                   OC_INSECURE=str(app["settings"]["insecure"]).lower())
-        env.setdefault("OC_LOG_LEVEL", "error")
-    return env
 
 
 def timer(service, calendar, delay):
@@ -245,12 +203,11 @@ install -m 600 payload/proxy.py payload/gateway.py {etc / 'home-stack'}/
 
 def dashboard_seed(settings, fleet, payload, units):
     dashboard = payload / "dashboard"
-    for name in ("dashboard.py", "dashboard_config.py"):
-        write(dashboard, name, RUNTIME.with_name(name).read_text(), 0o644)
-    for name in ("index.html", "dashboard.css", "dashboard.js"):
-        source = RUNTIME.parent / "dashboard_ui" / name
-        write(dashboard, f"dashboard_ui/{name}", source.read_text(), 0o644)
-    write(payload, "dashboard_ops.py", RUNTIME.with_name("dashboard_ops.py").read_text())
+    for name, (target, mode) in runtime_bundle.DASHBOARD.items():
+        dest = (payload if target.parent == runtime_bundle.CONFIG.parent else dashboard) / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(RUNTIME.parent / name, dest)
+        dest.chmod(mode)
     write(payload, "runtime_update.py", RUNTIME.with_name("runtime_update.py").read_text())
     write(payload, "runtime_bundle.py", Path(runtime_bundle.__file__).read_text())
     write(units, runtime_bundle.UPDATE_UNIT, runtime_bundle.UPDATE_SERVICE, 0o644)
@@ -326,7 +283,7 @@ for asset in payload/dashboard/*; do
     chmod -R a+rX "{target}/${{asset##*/}}"
 done
 install -m 640 -g home-stack-dashboard payload/dashboard.json {target}/settings.json
-{tls_install}install -m 600 payload/dashboard_ops.py payload/runtime_update.py payload/runtime_bundle.py {etc / 'home-stack'}/
+{tls_install}install -m 600 payload/dashboard_ops.py payload/dashboard_apps.py payload/runtime_update.py payload/runtime_bundle.py {etc / 'home-stack'}/
 """
 
 
@@ -364,22 +321,17 @@ dns-priority=-100
     network += "[ipv6]\nmethod=disabled\n"
     runtime_config = {key: value for key, value in config.items() if key not in ("pxe_fleet", "dashboard")}
     runtime_config["storage"] = storage
+    if pxe_fleet:
+        runtime_config["fleet_ports"] = fleet_ports(pxe_fleet["config"], thermostat=pxe_fleet["thermostat"] is not None)
     if subdomains:
         runtime_config["gateway_hosts"] = proxy["hosts"]
         runtime_config["gateway_dns_names"] = hostnames(dashboard)
     write(payload, "config.json", json.dumps(runtime_config, indent=2) + "\n")
     for app in apps:
-        write(payload, app["name"] + ".env", "".join(f"{k}={v}\n" for k, v in environment(runtime_config, app).items()))
-        if app["kind"] == "immich":
-            worker_env = {key: value for key, value in app["environment"].items()
-                          if key.startswith("MACHINE_LEARNING_") or key in ("IMMICH_LOG_LEVEL", "NO_COLOR")}
-            worker_env["TZ"] = config["timezone"]
-            write(payload, app["name"] + "-machine-learning.env", "".join(f"{k}={v}\n" for k, v in worker_env.items()))
-    shutil.copyfile(RUNTIME, payload / "controller.py")
-    shutil.copyfile(RUNTIME.with_name("ha_setup.py"), payload / "ha_setup.py")
-    shutil.copyfile(RUNTIME.with_name("images.py"), payload / "images.py")
-    shutil.copyfile(RUNTIME.with_name("storage.py"), payload / "storage.py")
-    shutil.copyfile(RUNTIME.with_name("web.py"), payload / "web.py")
+        for name, content in environment_files(runtime_config, app).items():
+            write(payload, name, content)
+    for name in runtime_bundle.CORE:
+        shutil.copyfile(RUNTIME.with_name(name), payload / name)
     if jellyfin:
         for name in ("ffmpeg", "ffprobe"):
             write(payload, f"jellyfin/{name}", (RUNTIME.parent / "jellyfin" / name).read_text(), 0o755)
@@ -458,7 +410,7 @@ mountpoint -q /var || mount /var
 mountpoint -q /usr/local || mount /usr/local
 install -d -m 700 /etc/home-stack /var/lib/home-stack
 install -m 600 payload/config.json payload/*.env /etc/home-stack/
-install -m 644 payload/controller.py payload/ha_setup.py payload/images.py payload/storage.py payload/web.py /etc/home-stack/
+install -m 644 {' '.join('payload/' + name for name in runtime_bundle.CORE)} /etc/home-stack/
 {jellyfin_install}{dashboard_install}install -m 644 payload/units/* /etc/systemd/system/
 printf '%s\\n' {shlex.quote(config['hostname'])} > /etc/hostname
 ln -snf {shlex.quote('/usr/share/zoneinfo/' + config['timezone'])} /etc/localtime
@@ -513,30 +465,9 @@ printf 'PasswordAuthentication no\\nKbdInteractiveAuthentication no\\nPermitRoot
         script += "systemctl disable sshd.service\n"
     script += "if command -v firewall-offline-cmd >/dev/null; then\n"
     for app in apps:
-        ports = app["ports"]
-        if app["kind"] == "pihole":
-            ports = ["53:53/tcp", "53:53/udp", f"{app['settings']['web_port']}:80/tcp"]
-        elif app["kind"] == "mosquitto":
-            ports = ["1883:1883/tcp"]
-        elif app["kind"] == "homeassistant":
-            ports = ["8123:8123/tcp", "5353:5353/udp", "1900:1900/udp"]
-        elif app["kind"] == "immich":
-            ports = [f"{app['settings']['web_port']}:2283/tcp"]
-        elif app["kind"] == "opencloud":
-            ports = [f"{app['settings']['web_port']}:9200/tcp"]
-        elif app["kind"] == "openwisp":
-            ports = [f"{app['settings']['web_port']}:443/tcp"]
-        elif app["kind"] == "transmission":
-            ports = transmission_ports(app)
-        elif app["kind"] == "jellyfin":
-            ports = jellyfin_ports(app)
-        elif app["network"] == "host":
-            port = app["health"].get("port")
-            if app["health"]["kind"] == "http":
-                from urllib.parse import urlsplit
-                parsed = urlsplit(app["health"]["url"])
-                port = parsed.port or (443 if parsed.scheme == "https" else 80)
-            ports = [f"{port}:{port}/tcp"]
+        ports = host_bindings(app)
+        if app["kind"] == "homeassistant":
+            ports = [*ports, "5353:5353/udp", "1900:1900/udp"]
         for port in ports:
             host = port.split(":")[0]
             protocol = port.split("/")[1]

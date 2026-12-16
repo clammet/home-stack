@@ -24,11 +24,13 @@ import uuid
 import xml.etree.ElementTree as ET
 
 if __package__:
+    from .applications import environment_files
     from .images import (OPENWISP_ROLES, deployment_name, image_references, jellyfin_ports,
                          openwisp_release_version, transmission_ports)
     from .storage import Storage, StorageUnavailable, child_path
     from .web import appliance_ipv4
 else:
+    from applications import environment_files
     from images import (OPENWISP_ROLES, deployment_name, image_references, jellyfin_ports,
                         openwisp_release_version, transmission_ports)
     from storage import Storage, StorageUnavailable, child_path
@@ -37,6 +39,7 @@ else:
 ROOT = Path("/var/lib/home-stack")
 CONFIG = Path("/etc/home-stack/config.json")
 STOPPED_APPS = Path("/run/home-stack-stopped")
+MAINTENANCE_LOCK = Path(os.sep, "run", "home-stack.lock")
 APP_CONTROL_ACTIONS = ("start", "stop", "restart")
 CANARY = "home-stack-health.test"
 CANARY_IP = "192.0.2.1"
@@ -152,6 +155,16 @@ def dns_probe(tcp=False, domain=CANARY):
             sock.send(packet)
             data = sock.recv(4096)
     return CANARY_IP in dns_answers(data, ident)
+
+
+class LocalRedirect(urllib.request.HTTPRedirectHandler):
+    """A health check must not follow a container to a different service."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urlsplit(newurl)
+        if (target.scheme, target.netloc) != (req.type, req.host):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 class App:
@@ -331,7 +344,10 @@ class App:
                     return True
             else:
                 url = self.app["health"]["url"]
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            handlers = [urllib.request.ProxyHandler({})]
+            if kind == "container":
+                handlers.append(LocalRedirect())
+            opener = urllib.request.build_opener(*handlers)
             with opener.open(url, timeout=5) as response:
                 # Jellyfin also returns HTTP 200 while running startup migrations.
                 return response.status == 200 and (kind != "jellyfin" or response.read(32).strip() == b"Healthy")
@@ -516,6 +532,57 @@ class App:
         for component in references:
             command("podman", "untag", "localhost/home-stack-" + deployment_name(self.app, component) + ":build", check=False)
 
+    def settings_pending(self):
+        return self.app.get("settings_revision") != self.state.get("settings_revision")
+
+    def apply_environment(self):
+        # config.json is the transaction boundary. Rebuild derived files under the
+        # maintenance lock, including on retry after an interrupted save.
+        for filename, content in environment_files(self.config, self.app).items():
+            with tempfile.NamedTemporaryFile(mode="w", dir=CONFIG.parent, delete=False) as stream:
+                staged = Path(stream.name)
+                try:
+                    stream.write(content)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                    staged.replace(CONFIG.parent / filename)
+                finally:
+                    staged.unlink(missing_ok=True)
+
+    def apply_settings(self):
+        revision = self.app.get("settings_revision")
+        active = self.state["active"]
+        if active:
+            try:
+                self.apply_environment()
+                self.stop()
+                self.start(active)
+                if not self.wait_healthy():
+                    raise RuntimeError("New settings failed health checks")
+            except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+                # Restore settings against the same data, never a previous image generation.
+                if "restore_settings" not in self.app:
+                    raise
+                self.app.update(self.app.pop("restore_settings"))
+                self.app["revision"] = secrets.token_hex(16)
+                self.apply_environment()
+                atomic_json(CONFIG, self.config)
+                self.stop()
+                self.start(active)
+                if not self.wait_healthy():
+                    raise RuntimeError("Restored previous settings but the application is unhealthy") from error
+                raise RuntimeError("Settings rejected. Previous settings restored.") from error
+        else:
+            self.apply_environment()
+            if self.state.get("attempted_settings") != revision:
+                self.state.update(failed={}, attempted_settings=revision)
+                self.save()
+            self.bootstrap()
+        if self.app.pop("restore_settings", None) is not None:
+            atomic_json(CONFIG, self.config)
+        self.state["settings_revision"] = revision
+        self.save()
+
     def reconcile(self):
         self.check_storage()
         for generation in (self.state["active"], self.state["previous"], self.state["pending"]):
@@ -525,6 +592,9 @@ class App:
             self.rollback_pending()
             # Surface the interruption even if the old generation recovered.
             raise RuntimeError("Recovered interrupted deployment; previous generation restored")
+        if self.settings_pending():
+            self.apply_settings()
+            return
         if not self.state["active"]:
             self.bootstrap()
             return
@@ -1133,8 +1203,11 @@ class Status:
             "status": "problem" if error else "recovered", "message": error or "Recovered", "time": int(time.time())}
         atomic_json(self.path, self.state)
 
-    def record_update(self, name, result):
-        self.state.setdefault("updates", {})[name] = {"result": result, "time": int(time.time())}
+    def record_activity(self, name, action, result):
+        event = {"name": name, "action": action, "result": result, "time": int(time.time())}
+        self.state["activity"] = [event, *self.state.get("activity", [])[:23]]
+        if action == "update":
+            self.state.setdefault("updates", {})[name] = {"result": result, "time": event["time"]}
         atomic_json(self.path, self.state)
 
     def flush(self):
@@ -1252,7 +1325,7 @@ def operate(config, action, root=ROOT, *, app_name=None, stopped_dir=STOPPED_APP
                   file=sys.stderr)
         return int(bool(unhealthy))
     if action == "status":
-        report = {"faults": status.state["faults"],
+        report = {"faults": status.state["faults"], "activity": status.state.get("activity", []),
                   "storage": {pool: storage.errors.get(pool, "mounted") for pool in storage.identities}, "apps": {}}
         for app in apps:
             setup = app.root / "setup.json"
@@ -1260,6 +1333,7 @@ def operate(config, action, root=ROOT, *, app_name=None, stopped_dir=STOPPED_APP
                 "healthy": app not in stopped and app not in unavailable and app.healthy(),
                 "stopped": app in stopped,
                 "active": app.state["active"], "pending": app.state["pending"],
+                "previous": app.state["previous"], "settings_pending": app.settings_pending(),
                 "setup": json.loads(setup.read_text()) if setup.exists() else None,
                 "last_update": status.state.get("updates", {}).get(app.app["name"]),
             }
@@ -1289,6 +1363,8 @@ def operate(config, action, root=ROOT, *, app_name=None, stopped_dir=STOPPED_APP
             if app in stopped:
                 app.stop()
                 status.record(name + ":runtime")
+                if action == "stop":
+                    status.record_activity(name, action, "success")
                 continue
             app.check_storage()
             # Updating one application must not prevent recovery of another.
@@ -1298,7 +1374,7 @@ def operate(config, action, root=ROOT, *, app_name=None, stopped_dir=STOPPED_APP
                 update_result = "up-to-date" if app.state["active"] == active else "updated"
                 status.record(name + ":update")
             else:
-                if action == "restart":
+                if action == "restart" and not app.settings_pending():
                     app.stop()
                 app.reconcile()
             status.record(name + ":runtime")
@@ -1320,12 +1396,13 @@ def operate(config, action, root=ROOT, *, app_name=None, stopped_dir=STOPPED_APP
             failed = True
             # Runtime exceptions never include command output/environment secrets.
             status.record(name + (":update" if action == "update" else ":runtime"), str(error))
-        if updating:
+        if updating or action in APP_CONTROL_ACTIONS:
             try:
-                status.record_update(name, update_result)
+                result = update_result if updating else ("failed" if name + ":runtime" in status.state["faults"] else "success")
+                status.record_activity(name, action, result)
             except OSError:
                 failed = True
-                print(f"Could not save the update result for {name}", file=sys.stderr)
+                print(f"Could not save the activity result for {name}", file=sys.stderr)
     status.flush()
     return int(failed)
 
@@ -1343,13 +1420,13 @@ def main():
     if args.no_wait and args.action != "status":
         parser.error("--no-wait is only available for status")
     os.umask(0o077)
-    config = json.loads(CONFIG.read_text())
     # OS and container maintenance share this lock, including health-checker.
-    with open("/run/home-stack.lock", "w") as lock:
+    with MAINTENANCE_LOCK.open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if args.no_wait else 0))
         except BlockingIOError:
             raise SystemExit(os.EX_TEMPFAIL) from None
+        config = json.loads(CONFIG.read_text())
         raise SystemExit(operate(config, args.action, app_name=args.app))
 
 

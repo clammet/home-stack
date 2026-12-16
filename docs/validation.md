@@ -60,8 +60,8 @@ checks.
 
 ## Dashboard web access
 
-Local tests exercised the setup listener, passkey enrollment gate, port and target validation, route conflicts, rejected reloads and recovery. An unprivileged nginx process served synthetic HTTP-01 tokens, rejected a dashboard hostname on the public port, forwarded path prefixes and query strings to a loopback server, and disabled one route while preserving another. This integration test runs when nginx and OpenSSL are available to a non-root user.
+Local tests exercised the setup listener, passkey enrollment gate, port and target validation, route conflicts, rejected reloads and recovery. An unprivileged nginx process served synthetic HTTP-01 tokens, rejected a dashboard hostname on the public port, forwarded path prefixes and query strings to a loopback server, and disabled one route while preserving another. The subdomain gateway test also verifies LAN and WAN routing with matching and mismatched request and TLS hostnames. These integration tests run when nginx and OpenSSL are available to a non-root user.
 
 A separate local test used Certbot with Pebble, Let's Encrypt's test ACME server. The dry run, issuance and renewal check succeeded. Both HTTPS listeners served a certificate verified against the test CA. No production certificate was requested.
 
-The appliance still needs a MicroOS boot with SELinux enforcing to verify package installation, systemd units and labels. Follow the [dashboard commissioning steps](dashboard.md#use-lets-encrypt-and-publish-selected-apps) to verify public DNS and forwarding, a real trusted passkey enrollment and off-LAN reachability before relying on it.
+The appliance still needs a MicroOS boot with SELinux enforcing to verify package installation, systemd units and labels. Follow the [dashboard commissioning steps](dashboard.md#get-a-trusted-certificate-and-optionally-publish-services) to verify public DNS and forwarding, a real trusted passkey enrollment and off-LAN reachability before relying on it.

@@ -17,7 +17,7 @@ The example configuration enables Pi-hole, Mosquitto, Home Assistant, Immich, an
 | [Transmission](docs/transmission.md) | BitTorrent downloads |
 | [OpenWISP](docs/openwisp.md) | OpenWrt device management |
 | [PXE Fleet](docs/pxe-fleet.md) | Network boot and Pi thermostat provisioning |
-| [Home Stack dashboard](docs/dashboard.md) | App links, health, maintenance, and optional HTTPS publishing |
+| [Home Stack dashboard](docs/dashboard.md) | Add and configure containers, monitor health, run maintenance, and manage web access |
 
 ## Install to NVMe
 

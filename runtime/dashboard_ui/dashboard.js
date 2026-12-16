@@ -1,630 +1,406 @@
-"use strict";
+import {ago, alert, api, badge, btn, busy, card, confirmAction, date, div, el, hint, icon, input,
+  modal, notify, readings, tool} from "./ui.js";
+import {addApplication, applications, appsPage, appTable} from "./apps.js";
+import {accessPage, refreshAccess} from "./access.js";
 
-const byId = id => document.getElementById(id);
-const passkeyButton = byId("passkey");
-const refreshButton = byId("refresh");
-let setupOnly = false;
-let hasProxy = false;
-let hasFleetDashboard = false;
-let needsEnrollmentCode = false;
-let gateway;
-let certificateTimer;
-let appStatusTimer;
-let runtimeTimer;
-let runtimeStatus;
-let runtimeRequest = false;
-const appRequests = new Map();
-const fleetUnit = "pxe-fleet.service";
-const diagnosticButtons = [...byId("diagnostic-buttons").querySelectorAll("button")];
-const actions = {
-  "reconcile": ["Reconcile apps", "Run the recovery and configuration checks now?"],
-  "update": ["Update containers", "Check for container updates now? Apps can briefly go offline."],
-  "os-update": ["Update MicroOS", "Check for MicroOS updates now? The Pi may reboot."],
-  "usb-scrub": ["Scrub USB mirror", "Check both members of the USB mirror now? This can take a while."],
-};
+const root = document.querySelector("#root");
+const brand = () => div("brand", div("brand-mark", icon("layers", 25)), "Home Stack");
+let current;
 
-function element(tag, text, className) {
-  const node = document.createElement(tag);
-  if (text !== undefined) node.textContent = text;
-  if (className) node.className = className;
-  return node;
-}
-
-function message(id, text) {
-  const node = byId(id);
-  node.textContent = text || "";
-  node.hidden = !text;
-}
-
-async function api(path, body) {
-  const options = body === undefined ? {} : {
-    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
-  };
-  const response = await fetch(path, options);
-  const result = await response.json();
-  if (response.status === 401) showSignIn(true);
-  if (!response.ok) throw new Error(result.error || "The request failed.");
-  return result;
-}
-
-function showSignIn(registered) {
-  clearTimeout(certificateTimer);
-  clearTimeout(appStatusTimer);
-  clearTimeout(runtimeTimer);
-  runtimeStatus = null;
-  gateway = null;
-  byId("dashboard").hidden = true;
-  byId("account").hidden = true;
-  byId("sign-in").hidden = false;
-  for (const id of ["applications", "faults", "storage", "maintenance", "diagnostics", "certificate", "routes",
-    "service-routes", "target", "setup-code"]) byId(id).replaceChildren();
-  byId("enrollment").hidden = registered || !needsEnrollmentCode;
-  byId("code").value = "";
-  message("app-message");
-  message("maintenance-message");
-  message("runtime-update-message");
-  byId("auth-heading").textContent = registered ? "Sign in to Home Stack" : "Set up your passkey";
-  byId("auth-description").textContent = registered
-    ? "Use the passkey you registered for this dashboard."
-    : "Register a passkey for the dashboard owner.";
-  passkeyButton.textContent = registered ? "Sign in with passkey" : "Register passkey";
-  passkeyButton.hidden = false;
-  passkeyButton.disabled = !(window.isSecureContext && window.PublicKeyCredential?.parseCreationOptionsFromJSON
-    && window.PublicKeyCredential?.parseRequestOptionsFromJSON);
-  if (passkeyButton.disabled) message("message", "Open this dashboard in a passkey-capable browser using HTTPS or localhost.");
-}
-
-function showDashboard() {
-  byId("sign-in").hidden = true;
-  byId("dashboard").hidden = false;
-  byId("account").hidden = setupOnly;
-  byId("proxy").hidden = !hasProxy;
-  byId("setup").hidden = !setupOnly;
-  byId("public").hidden = true;
-  byId("service-access").hidden = true;
-  for (const id of ["overview", "maintenance-panel", "diagnostics-panel"]) byId(id).hidden = setupOnly;
-  if (setupOnly) byId("hostname").textContent = "Local certificate setup";
-  message("message");
-  if (!setupOnly) refreshRuntimeUpdate();
-  refresh();
-}
-
-passkeyButton.addEventListener("click", async () => {
-  passkeyButton.disabled = true;
-  message("message");
-  try {
-    const {flow, registering, publicKey} = await api("/api/passkey/begin", {code: byId("code").value.trim()});
-    const credential = registering
-      ? await navigator.credentials.create({publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(publicKey)})
-      : await navigator.credentials.get({publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(publicKey)});
-    const result = await api("/api/passkey/complete", {flow, credential: credential.toJSON()});
-    if (result.authenticated) {
-      showDashboard();
-    } else {
-      showSignIn(true);
-      message("message", "Passkey registered. Sign in to continue.");
-    }
-  } catch (error) {
-    message("message", error.name === "NotAllowedError" ? "The passkey request was cancelled or timed out." : error.message);
-  } finally {
-    passkeyButton.disabled = false;
-  }
-});
-
-byId("logout").addEventListener("click", async () => {
-  try {
-    await api("/api/logout", {});
-    showSignIn(true);
-    message("message", "Signed out.");
-  } catch (error) {
-    message("overview-message", error.message);
-  }
-});
-
-byId("export-auth").addEventListener("click", async () => {
-  try {
-    const settings = await api("/api/auth-export");
-    const blob = new Blob([JSON.stringify(settings, null, 2) + "\n"], {type: "application/json"});
-    const url = URL.createObjectURL(blob);
-    const link = element("a");
-    link.href = url;
-    link.download = "dashboard-auth.json";
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  } catch (error) {
-    message(byId("dashboard").hidden ? "message" : "overview-message", error.message);
-  }
-});
-
-function list(id, entries, empty) {
-  byId(id).replaceChildren(...(entries.length ? entries : [element("p", empty)]));
-}
-
-function badge(text, tone) {
-  return element("span", text, "badge " + tone);
-}
-
-function unitBusy(state) {
-  return Boolean(Number(state?.Job)) || ["activating", "deactivating", "reloading"].includes(state?.ActiveState);
-}
-
-function scheduleAppStatusRefresh() {
-  clearTimeout(appStatusTimer);
-  appStatusTimer = setTimeout(() => {
-    if (refreshButton.disabled) scheduleAppStatusRefresh();
-    else refresh({statusOnly: true});
-  }, 4000);
-}
-
-async function requestAppAction(name, label, action, button) {
-  if (appRequests.has(name)) return;
-  const confirmation = {
-    update: "Check for updates and install any available update for " + label + "? It may briefly go offline.",
-    stop: "Stop " + label + "? It will stay stopped until you start it or reboot Home Stack.",
-    restart: "Restart " + label + "? It may briefly go offline.",
-  }[action];
-  if (confirmation && !window.confirm(confirmation)) return;
-  appRequests.set(name, action);
-  const available = [...button.parentElement.querySelectorAll("button:not(:disabled)")];
-  available.forEach(control => { control.disabled = true; });
-  const text = button.textContent;
-  button.textContent = "Queuing…";
-  message("app-message");
-  try {
-    await (action === "update" ? api("/api/app-update", {name}) : api("/api/app-control", {name, action}));
-    button.textContent = "Queued…";
-  } catch (error) {
-    available.forEach(control => { control.disabled = false; });
-    button.textContent = text;
-    if (!byId("dashboard").hidden) message("app-message", label + " · " + error.message);
-  } finally {
-    appRequests.delete(name);
-    if (!byId("dashboard").hidden) scheduleAppStatusRefresh();
-  }
-}
-
-function appEntry(name, app, url, controlUnits, updateUnit, units) {
-  const fleet = name === fleetUnit;
-  const label = fleet ? "PXE Fleet" : name;
-  const fleetState = fleet ? units[fleetUnit] : null;
-  const checking = updateUnit && (unitBusy(units[updateUnit]) || appRequests.get(name) === "update");
-  const controlling = Object.values(controlUnits).some(unit => unitBusy(units[unit])) ||
-    (appRequests.has(name) && appRequests.get(name) !== "update");
-  const running = fleet ? fleetState?.ActiveState === "active" : app?.healthy;
-  const stopped = fleet ? fleetState?.ActiveState === "inactive" : app?.stopped;
-  const failedControls = Object.values(controlUnits).some(unit => units[unit]?.ActiveState === "failed");
-  const row = element("article", undefined, "entry");
-  const heading = element("div", undefined, "app-heading");
-  const title = element("div");
-  let state = ["Health unavailable", ""];
-  if (controlling) state = ["Changing service state…", ""];
-  else if (stopped && !failedControls) state = ["Stopped", ""];
-  else if (running) state = fleet ? ["Controller running", "good"] : ["Healthy", "good"];
-  else if (failedControls) state = ["Service action failed", "attention"];
-  else if (app) state = app.active ? ["Unhealthy", "attention"] : ["No active deployment", "attention"];
-  title.append(element("h3", label), badge(...state));
-  const controls = element("div", undefined, "button-row");
-  heading.append(title, controls);
-  row.append(heading);
-  if (url) {
-    const link = element("a", fleet ? "Open client dashboard" : "Open");
-    link.href = url;
-    if (!fleet) {
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-      link.setAttribute("aria-label", "Open " + label + " in a new tab");
-    }
-    controls.append(link);
-  }
-  const lifecycle = element("div", undefined, "button-row details");
-  row.append(lifecycle);
-  for (const [action, text] of Object.entries({start: "Start", stop: "Stop", restart: "Restart"})) {
-    const button = element("button", text);
-    button.type = "button";
-    button.setAttribute("aria-label", text + " " + label);
-    button.disabled = checking || controlling || units[controlUnits[action]]?.LoadState !== "loaded" ||
-      (action === "start" && running) || (action === "stop" && stopped && !failedControls);
-    button.addEventListener("click", () => requestAppAction(name, label, action, button));
-    lifecycle.append(button);
-  }
-  if (failedControls && !controlling) {
-    row.append(element("p", "A service action failed. See Maintenance journal.", "details attention"));
-  }
-  if (updateUnit) {
-    const button = element("button", checking ? "Checking for updates…" : "Check for updates");
-    button.type = "button";
-    button.setAttribute("aria-label", "Check for updates for " + label);
-    button.disabled = stopped || controlling || checking || units[updateUnit]?.LoadState !== "loaded";
-    button.addEventListener("click", () => requestAppAction(name, label, "update", button));
-    lifecycle.append(button);
-  }
-  if (updateUnit && !checking) {
-    const last = app?.last_update;
-    const result = {"updated": "Updated", "up-to-date": "Up to date", "failed": "Update check failed"}[last?.result];
-    if (result) {
-      const time = new Date(last.time * 1000).toLocaleString();
-      row.append(element("p", result + " · " + time, last.result === "failed" ? "details attention" : "details"));
-    }
-    if (units[updateUnit]?.ActiveState === "failed" && last?.result !== "failed") {
-      row.append(element("p", "Last manual update job failed. See Maintenance journal.", "details attention"));
-    }
-  }
-  if (!app) return row;
-  if (app.pending) row.append(element("p", "A deployment is pending.", "details"));
-  if (app.setup) {
-    row.append(element("p", "Home Assistant setup · " + app.setup.status, "details"));
-    for (const item of [...(app.setup.errors || []), ...(app.setup.pending || [])]) {
-      row.append(element("small", typeof item === "string" ? item : JSON.stringify(item)), element("br"));
-    }
-  }
-  if (app.active || app.pending) {
-    const details = element("details", undefined, "details");
-    details.append(element("summary", "Image and generation details"),
-      element("pre", JSON.stringify({active: app.active, pending: app.pending}, null, 2)));
-    row.append(details);
-  }
-  return row;
-}
-
-function reportedEntry([name, status]) {
-  const row = element("article", undefined, "entry");
-  row.append(element("h3", name), element("p", status, status === "mounted" ? "good" : "attention"));
-  return row;
-}
-
-function renderStatus(status) {
-  const {report, units, app_links: links, app_updates: appUpdates, app_controls: appControls} = status;
-  byId("hostname").textContent = status.hostname;
-  byId("last-checked").textContent = "Checked at " + new Date().toLocaleTimeString();
-  message("overview-message", status.message);
-  const apps = Object.entries(appControls);
-  const appLink = name => name === fleetUnit ? (hasFleetDashboard ? "/fleet/" : null) : links[name];
-  list("applications", apps.map(([name, controls]) =>
-    appEntry(name, report?.apps?.[name], appLink(name), controls, appUpdates[name], units)),
-    "No applications configured.");
-  if (apps.some(([name, controls]) =>
-    [appUpdates[name], ...Object.values(controls)].some(unit => unitBusy(units[unit])))) scheduleAppStatusRefresh();
-  list("faults", Object.entries(report?.faults || {}).map(reportedEntry),
-    report ? "No recorded faults." : "Fault status unavailable.");
-  list("storage", Object.entries(report?.storage || {}).map(reportedEntry),
-    report ? "No bulk pools configured." : "Storage status unavailable.");
-  const rows = Object.entries(status.actions);
-  list("maintenance", rows.map(([key, unit]) => serviceEntry(key, unit, units[unit])), "No maintenance services found.");
-}
-
-function renderRuntimeUpdate() {
-  const {current, latest, available, busy, installer, install} = runtimeStatus || {};
-  const phase = install?.phase;
-  const waiting = busy || phase === "rebooting";
-  byId("runtime-version").textContent = runtimeStatus ? "Running " + (current || "a provisioned build") : "";
-  byId("runtime-check").disabled = runtimeRequest || waiting;
-  const button = byId("runtime-install");
-  button.hidden = !available || !installer || waiting;
-  button.disabled = runtimeRequest;
-  const progress = {
-    queued: "Queued Home Stack " + install?.tag + " for installation.",
-    installing: "Installing Home Stack " + install?.tag + "…",
-    staged: "Home Stack " + install?.tag + " is staged.",
-    rebooting: "Home Stack " + install?.tag + " is staged. Sign in again after the reboot.",
-  };
-  const result = available ? "Home Stack " + latest + " is available."
-    : latest ? "Home Stack is up to date." : "";
-  message("runtime-update-message", install?.error ? [result, install.error].filter(Boolean).join(" ")
-    : progress[phase] || result);
-}
-
-async function refreshRuntimeUpdate(body) {
-  if (runtimeRequest || setupOnly || byId("dashboard").hidden) return;
-  clearTimeout(runtimeTimer);
-  runtimeRequest = true;
-  renderRuntimeUpdate();
-  if (body?.action === "check") message("runtime-update-message", "Checking for Home Stack updates…");
-  let error;
-  try {
-    const status = await api("/api/runtime-update", body);
-    if (!byId("dashboard").hidden) runtimeStatus = status;
-  } catch (failure) {
-    error = failure.message;
-  } finally {
-    runtimeRequest = false;
-    if (!byId("dashboard").hidden) {
-      renderRuntimeUpdate();
-      if (error) message("runtime-update-message", error);
-      if (runtimeStatus?.busy && runtimeStatus.install?.phase !== "rebooting") {
-        runtimeTimer = setTimeout(refreshRuntimeUpdate, 3000);
-      }
-    }
-  }
-}
-
-byId("runtime-check").addEventListener("click", () => refreshRuntimeUpdate({action: "check"}));
-byId("runtime-install").addEventListener("click", () => {
-  const tag = runtimeStatus?.latest;
-  if (tag && window.confirm("Install Home Stack " + tag + " and reboot the appliance?")) {
-    refreshRuntimeUpdate({action: "install", tag});
-  }
-});
-
-function serviceEntry(key, unit, state) {
-  const row = element("div", undefined, "entry service-row");
-  const text = element("div");
-  const [label, confirmation] = actions[key];
-  const active = state?.ActiveState;
-  let summary = "Status unavailable";
-  if (state?.LoadState === "loaded") {
-    summary = active === "inactive" ? (state.Result === "success" ? "Idle" : state.Result) : active;
-  }
-  const busy = unitBusy(state);
-  text.append(element("h3", label), badge(summary, active === "failed" ? "attention" : busy ? "good" : ""));
-  row.append(text);
-  if (confirmation) {
-    const button = element("button", "Run");
-    button.type = "button";
-    button.setAttribute("aria-label", label);
-    button.disabled = busy || state?.LoadState !== "loaded";
-    button.addEventListener("click", async () => {
-      if (!window.confirm(confirmation)) return;
-      button.disabled = true;
-      message("maintenance-message", "Sending " + label.toLowerCase() + " request…");
-      try {
-        await api("/api/action", {name: key});
-        message("maintenance-message", label + " queued.");
-        await refresh();
-      } catch (error) {
-        message("maintenance-message", error.message);
-      } finally {
-        button.disabled = false;
-      }
-    });
-    row.append(button);
-  }
-  return row;
-}
-
-function showRoutes() {
-  const {routes, public_host: host, targets} = gateway;
-  byId("public-heading").textContent = "Public routes on " + host;
-  const select = byId("target");
-  const selected = select.value;
-  select.replaceChildren(...Object.entries(targets).map(([name, url]) => new Option(name + " · " + url, name)));
-  if (Object.hasOwn(targets, selected)) select.value = selected;
-  byId("add-route").hidden = !select.options.length;
-  list("routes", routes.map((route, index) => {
-    const row = element("div", undefined, "entry service-row");
-    const text = element("div");
-    const url = "https://" + host + route.prefix;
-    const path = element(route.enabled ? "a" : "strong", route.prefix);
-    if (route.enabled) path.href = url;
-    text.append(path, " → " + route.target, element("p", route.strip ? "Strip prefix" : "Keep prefix"));
-    const controls = element("div", undefined, "button-row");
-    const toggle = element("button", route.enabled ? "Disable" : "Enable");
-    toggle.setAttribute("aria-label", toggle.textContent + " " + route.prefix);
-    toggle.onclick = () => {
-      if (!route.enabled && !window.confirm("Publish " + route.target + " at " + url +
-        "? Anyone on the internet can reach this app without a dashboard passkey.")) return;
-      saveRoutes(routes.map((item, i) => i === index ? {...item, enabled: !item.enabled} : item));
-    };
-    const remove = element("button", "Remove");
-    remove.onclick = () => {
-      if (window.confirm("Remove the route for " + route.prefix + "?")) {
-        saveRoutes(routes.filter((_, i) => i !== index));
-      }
-    };
-    const state = gateway.current === false ? badge("Unconfirmed", "attention")
-      : route.enabled ? badge("Public", "attention") : badge("Disabled", "");
-    controls.append(state, toggle, remove);
-    row.append(text, controls);
-    return row;
-  }), select.options.length ? "No routes configured." : "No eligible web applications.");
-}
-
-function showServiceAccess() {
-  list("service-routes", Object.entries(gateway.services).map(([name, service]) => {
-    const row = element("div", undefined, "entry service-row");
-    const text = element("div");
-    text.append(element("strong", name));
-    for (const host of gateway.hosts[name] || []) {
-      const line = element("p");
-      const link = element("a", host);
-      link.href = "https://" + host + "/";
-      line.append(link);
-      text.append(line);
-    }
-
-    const controls = element("div", undefined, "button-row");
-    for (const [setting, title] of [["wan", "WAN access"], ["direct", "Direct LAN access"]]) {
-      const label = element("label", undefined, "checkbox");
-      const input = document.createElement("input");
-      input.type = "checkbox";
-      input.checked = service[setting];
-      input.disabled = setting === "wan" && !service.wan && (!gateway.wan_ready || !service.host);
-      input.setAttribute("aria-label", title + " for " + name);
-      input.onchange = () => {
-        if (setting === "wan" && input.checked && !window.confirm(
-          "Allow internet access to " + service.host + "? This app handles its own sign-in."
-        )) {
-          input.checked = false;
-          return;
-        }
-        saveServiceAccess(name, setting, input.checked);
-      };
-      const port = new URL(service.target).port;
-      label.append(input, " " + title + (setting === "direct" && port ? " · " + port : ""));
-      controls.append(label);
-    }
-    row.append(text, controls);
-    return row;
-  }), "No eligible web applications.");
-}
-
-async function saveServiceAccess(app, setting, enabled) {
-  byId("service-access").inert = true;
-  message("service-message", "Applying access settings…");
-  try {
-    const updated = await api("/api/proxy/routes", {app, setting, enabled, revision: gateway.revision});
-    if (byId("dashboard").hidden) return;
-    Object.assign(gateway, updated);
-    message("service-message", "Access settings saved.");
-  } catch (error) {
-    message("service-message", error.message);
-  } finally {
-    if (!byId("dashboard").hidden) showServiceAccess();
-    byId("service-access").inert = false;
-  }
-}
-
-async function saveRoutes(routes) {
-  byId("public").inert = true;
-  message("route-message", "Applying routes…");
-  try {
-    const updated = await api("/api/proxy/routes", {routes, revision: gateway.revision});
-    if (byId("dashboard").hidden) return;
-    Object.assign(gateway, updated, {current: true});
-    byId("proxy-status").replaceChildren(badge("nginx running", "good"));
-    showRoutes();
-    message("route-message", "Routes saved.");
-    return true;
-  } catch (error) {
-    message("route-message", error.message);
-  } finally {
-    byId("public").inert = false;
-  }
-}
-
-byId("add-route").onsubmit = async event => {
-  event.preventDefault();
-  const input = byId("prefix").value.trim();
-  const prefix = input === "/" ? input : input.replace(/\/$/, "");
-  const route = {prefix, target: byId("target").value, strip: byId("strip").checked, enabled: false};
-  if (await saveRoutes([...gateway.routes, route])) byId("prefix").value = "";
-};
-
-function certificateBusy(busy) {
-  byId("test-cert").disabled = byId("request-cert").disabled = busy;
-  clearTimeout(certificateTimer);
-  if (busy) certificateTimer = setTimeout(refreshProxy, 2500);
-}
-
-async function refreshProxy() {
-  try {
-    const data = await api("/api/proxy");
-    if (byId("dashboard").hidden) return;
-    gateway = data;
-    const {origin, public_host: host, http_port: http, expires, active, busy, last} = data;
-    byId("proxy-status").replaceChildren(!active ? badge("nginx unreachable", "attention")
-      : data.current === false ? badge("Configuration out of sync", "attention") : badge("nginx running", "good"));
-    byId("certificate").replaceChildren(
-      element("h3", expires ? "Certificate expires " + new Date(expires).toLocaleString() : "No trusted certificate installed"));
-    if (data.hostnames) {
-      byId("certificate").append(
-        element("p", "Point the public DNS records for " + data.hostnames.join(", ") + " at your router."),
-        element("p", "Forward WAN TCP 80 to " + http + " for certificate validation and renewal."));
-      if (data.wan_port) {
-        byId("certificate").append(element("p", "To publish selected services, forward WAN TCP 443 to " +
-          data.wan_port + ". The dashboard stays on the LAN listener."));
-      }
-    } else {
-      byId("certificate").append(
-        element("p", "Point both " + new URL(origin).hostname + " and " + host +
-          " at your public IP. Forward TCP 80 to port " + http + " for validation and renewal."),
-        element("p", "Forward TCP 443 only when publishing apps. Keep the dashboard and all other ports private."));
-    }
-    if (data.current === false && expires) {
-      byId("certificate").append(element("p", "Live routes could not be confirmed. Check renewal to reapply the saved configuration.",
-        "attention"));
-    }
-    if (last) {
-      const summary = "Last " + last.action + " · " + new Date(last.time * 1000).toLocaleString();
-      byId("certificate").append(element("p", summary + (last.success ? " · Succeeded" : " · Failed"),
-        last.success ? "good" : "attention"));
-      if (last.error) byId("certificate").append(element("pre", last.error));
-    }
-    byId("request-cert").textContent = expires ? "Check renewal" : "Request certificate";
-    message("certificate-message", busy ? "Certificate operation in progress…" : "");
-    certificateBusy(busy);
-    if (setupOnly) {
-      byId("last-checked").textContent = "Checked at " + new Date().toLocaleTimeString();
-      byId("dashboard-link").href = byId("dashboard-link").textContent = origin;
-      const {code} = await api("/api/enrollment-code", {});
-      byId("enrollment-help").hidden = !code;
-      byId("setup-code").textContent = code || "Owner passkey registered.";
-    } else {
-      byId("public").hidden = Boolean(data.hostnames);
-      byId("service-access").hidden = !data.hostnames;
-      if (data.hostnames) showServiceAccess();
-      else showRoutes();
-    }
-  } catch (error) {
-    certificateBusy(false);
-    message("certificate-message", error.message);
-  }
-}
-
-for (const action of ["test", "request"]) {
-  byId(action + "-cert").onclick = async () => {
-    const purpose = action === "test" ? "Test validation using the staging service" : "Request or renew the trusted certificate";
-    if (!window.confirm(purpose + " and agree to the Let's Encrypt Subscriber Agreement (https://letsencrypt.org/repository/)?")) return;
+function signIn(session, message) {
+  clearTimeout(current?.timer);
+  clearTimeout(current?.accessTimer);
+  clearTimeout(current?.runtimeTimer);
+  current = null;
+  for (const dialog of document.querySelectorAll("dialog")) dialog.close();
+  notify();
+  document.title = "Home Stack";
+  const register = !session.registered;
+  const code = input("code", "", {autocomplete: "one-time-code", required: true, placeholder: "Private enrollment code",
+    "aria-label": "Private enrollment code"});
+  const supported = window.isSecureContext && window.PublicKeyCredential?.parseCreationOptionsFromJSON &&
+    window.PublicKeyCredential.parseRequestOptionsFromJSON;
+  const error = div("form-message", !supported ? alert("Use a passkey-capable browser on HTTPS or localhost.") :
+    message && alert(message, "info"));
+  const submit = btn(register ? "Register passkey" : "Sign in with passkey", "fingerprint", null, "primary",
+    {type: "submit", disabled: !supported});
+  const form = el("form", "auth-card stack", brand(), div("", el("h1", "", register ? "Set up your passkey" : "Welcome back"),
+    hint(register ? "Register the owner passkey for this appliance." : "Use your owner passkey to sign in to Home Stack.")),
+  register && session.code_required && code, error, submit);
+  form.onsubmit = async event => {
+    event.preventDefault();
+    submit.disabled = true;
+    error.replaceChildren();
     try {
-      certificateBusy(true);
-      await api("/api/proxy/" + action, {agree: true});
-      message("certificate-message", "Request queued…");
-    } catch (error) {
-      certificateBusy(false);
-      message("certificate-message", error.message);
+      const {flow, registering, publicKey} = await api("passkey/begin", {code: code.value.trim()});
+      const credential = registering
+        ? await navigator.credentials.create({publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(publicKey)})
+        : await navigator.credentials.get({publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(publicKey)});
+      const result = await api("passkey/complete", {flow, credential: credential.toJSON()});
+      if (result.authenticated) dashboard({...session, authenticated: true});
+      else signIn({...session, registered: true}, "Passkey registered. Sign in to continue.");
+    } catch (failure) {
+      error.replaceChildren(alert(failure.name === "NotAllowedError" ? "Passkey request cancelled or timed out." : failure.message));
+      submit.disabled = false;
     }
   };
+  root.replaceChildren(el("main", "auth", form));
 }
 
-async function refresh({statusOnly = false} = {}) {
-  if (refreshButton.disabled) return;
-  clearTimeout(appStatusTimer);
-  refreshButton.disabled = true;
-  refreshButton.textContent = "Checking…";
+async function logout() {
   try {
-    if (hasProxy && !statusOnly) await refreshProxy();
-    if (setupOnly || byId("dashboard").hidden) return;
-    const status = await api("/api/status");
-    if (!byId("dashboard").hidden) renderStatus(status);
-  } catch (error) {
-    message(byId("dashboard").hidden ? "message" : "overview-message", error.message);
-  } finally {
-    refreshButton.textContent = "Refresh status";
-    refreshButton.disabled = false;
-  }
+    await api("logout", {});
+    signIn({...current.session, registered: true}, "Signed out.");
+  } catch (error) { notify(error.message, true); }
 }
-refreshButton.addEventListener("click", () => refresh());
 
-for (const button of diagnosticButtons) {
-  button.addEventListener("click", async () => {
-    const output = byId("diagnostics");
-    diagnosticButtons.forEach(control => { control.disabled = true; });
-    output.replaceChildren(element("p", "Running " + button.textContent.toLowerCase() + "…"));
-    try {
-      const {readings} = await api("/api/diagnostic", {name: button.dataset.diagnostic});
-      if (byId("dashboard").hidden) return;
-      output.replaceChildren(...readings.map(reading => {
-        const row = element("section", undefined, "entry");
-        const command = element("h3", reading.name);
-        if (reading.code !== 0) command.append(element("small", " · Exit " + reading.code, "attention"));
-        row.append(command, element("pre", reading.output || "No output."));
-        return row;
-      }));
-    } catch (error) {
-      if (byId("dashboard").hidden) message("message", error.message);
-      else output.replaceChildren(element("p", error.message, "attention"));
-    } finally {
-      diagnosticButtons.forEach(control => { control.disabled = false; });
+function account() {
+  const {body} = modal("Owner account");
+  body.append(div("stack", hint("Your passkey protects access to this dashboard. Sessions last up to eight hours."),
+    el("a", {class: "btn", href: "/api/auth-export", download: "dashboard-auth.json"}, icon("file-key-2"), "Export passkey settings"),
+    hint("Keep this export private. It lets a new deployment on the same hostname recognize your existing passkey."),
+    btn("Sign out", "log-out", logout)));
+}
+
+const pages = {
+  overview: ["Overview", "layout-dashboard"],
+  applications: ["Applications", "boxes"],
+  access: ["Web access", "globe"],
+  maintenance: ["Maintenance", "wrench"],
+  diagnostics: ["Diagnostics", "activity"],
+};
+function navigation(ctx) {
+  const links = div("nav");
+  for (const [id, [title, glyph]] of Object.entries(pages)) {
+    if (id === "access" && !ctx.session.proxy) continue;
+    if (id === "overview" || id === "maintenance") links.append(el("p", "eyebrow", id === "overview" ? "Workspace" : "System"));
+    links.append(el("a", {href: "#" + id, onclick: () => ctx.shell.classList.remove("menu-open")},
+      icon(glyph, 19), title, id === "applications" && el("span", {id: "app-count"})));
+  }
+  return el("aside", "sidebar", div("between", brand(), tool("Close menu", "x", () => ctx.shell.classList.remove("menu-open"),
+    {class: "mobile icon-btn"})), el("nav", {"aria-label": "Main"}, links),
+  div("sidebar-bottom", el("button", {class: "account", onclick: account}, div("avatar", icon("user-round", 18)),
+    div("", el("strong", "", "Owner"), hint("Passkey session")), icon("chevrons-up-down", 16)),
+  btn("Sign out", "log-out", logout, "quiet")));
+}
+
+function bytes(value) {
+  const unit = value >= 2 ** 40 ? 4 : value >= 2 ** 30 ? 3 : 2;
+  return Number((value / 1024 ** unit).toFixed(1)) + " " + ["MiB", "GiB", "TiB"][unit - 2];
+}
+const percent = stats => stats?.total ? Math.round(stats.used * 100 / stats.total) : null;
+const uptime = s => s >= 86400 ? Math.floor(s / 86400) + "d " + Math.floor(s % 86400 / 3600) + "h" :
+  s >= 3600 ? Math.floor(s / 3600) + "h " + Math.floor(s % 3600 / 60) + "m" : Math.floor(s / 60) + "m";
+
+function metric(name, value, note, glyph, tone, progress) {
+  const graphic = div("gauge " + tone, icon(glyph, 22));
+  if (progress != null) {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 48 48");
+    svg.setAttribute("aria-hidden", "true");
+    const circle = document.createElementNS(ns, "circle");
+    for (const [key, number] of Object.entries({cx: 24, cy: 24, r: 22, pathLength: 100, "stroke-dasharray": progress + " 100"})) {
+      circle.setAttribute(key, number);
     }
+    svg.append(circle);
+    graphic.append(svg);
+  }
+  return div("metric card", div("", el("h3", "", name), div("value", value ?? "—"), hint(note || "Unavailable")), graphic);
+}
+
+function metrics(ctx, list) {
+  const {cpu, memory, cores, uptime: seconds} = ctx.status.resources;
+  const up = list.filter(a => a.healthy).length;
+  const today = seconds == null ? "" : new Date(Date.now() - seconds * 1000).toLocaleDateString(undefined, {month: "short", day: "numeric"});
+  const known = !!ctx.status.report;
+  return div("metrics",
+    metric("Applications", known ? [up, el("span", "", " / " + list.length)] : null,
+      known ? (up === list.length ? "All healthy" : (list.length - up) + " not healthy") : "Checking health", "boxes", "teal",
+      known && list.length ? up * 100 / list.length : null),
+    metric("CPU usage", cpu == null ? null : cpu + "%", cores && cores + " logical cores", "cpu", "blue", cpu),
+    metric("Memory", memory && percent(memory) + "%", memory && bytes(memory.used) + " of " + bytes(memory.total), "memory-stick", "purple", percent(memory)),
+    metric("Uptime", seconds != null ? uptime(seconds) : null, today && "Since " + today, "clock-3", "amber"));
+}
+
+function storage(status) {
+  const disks = status.resources.disks;
+  const items = ["system", ...status.pools].map(name => {
+    const disk = disks[name];
+    const state = status.report?.storage[name];
+    const label = {system: "System disk", nvme: "NVMe bulk", usb: "USB mirror"}[name];
+    const usage = percent(disk);
+    return div("disk", div("between", div("inline", icon(name === "system" ? "hard-drive" : "database", 16),
+      el("strong", "", label)), disk && el("span", "", usage + "%")),
+    disk ? [el("progress", {max: disk.total, value: disk.used, class: usage >= 90 ? "high" : "", "aria-label": label}),
+      hint(bytes(disk.used) + " used of " + bytes(disk.total))] :
+      hint(state && state !== "mounted" ? state : "Capacity unavailable"));
   });
+  return card("Storage", div("pad stack", items), el("a", {href: "#diagnostics", "aria-label": "Host and disk diagnostics"}, icon("arrow-up-right")));
 }
 
-api("/api/session")
-  .then(session => {
-    setupOnly = session.setup;
-    hasProxy = session.proxy;
-    hasFleetDashboard = session.fleet_dashboard;
-    needsEnrollmentCode = session.code_required;
-    if (setupOnly || session.authenticated) showDashboard();
-    else showSignIn(session.registered);
-  })
-  .catch(error => message("message", error.message));
+function faults(status) {
+  const items = Object.entries(status.report?.faults || {});
+  for (const [pool, state] of Object.entries(status.report?.storage || {})) {
+    if (state !== "mounted" && !items.some(([name]) => name === "storage:" + pool)) items.push(["storage:" + pool, state]);
+  }
+  if (!items.length) return null;
+  return div("faults", div("between", div("inline", icon("triangle-alert"), el("strong", "", "Recorded faults")),
+    el("a", {href: "#diagnostics"}, "Diagnostics", icon("arrow-right", 15))),
+  items.map(([name, text]) => el("p", "", el("strong", "", name), " · ", text)));
+}
+
+function activity(ctx) {
+  const entries = [...(ctx.status.report?.activity || [])];
+  for (const [name, app] of Object.entries(ctx.status.report?.apps || {})) {
+    if (app.last_update && !entries.some(e => e.name === name && e.action === "update")) {
+      entries.push({name, action: "update", ...app.last_update});
+    }
+  }
+  const actions = {start: "Started", stop: "Stopped", restart: "Restarted", update: "Checked for updates"};
+  const items = entries.sort((a, b) => b.time - a.time).slice(0, 5).map(e => {
+    const failed = e.result === "failed";
+    const summary = failed ? e.action + " failed" : e.result === "updated" ? "Installed update" : actions[e.action];
+    return div("event", div("event-mark " + (failed ? "rose" : e.action === "update" ? "teal" : "blue"),
+      icon(failed ? "circle-alert" : e.action === "update" ? "check" : "rotate-cw", 14)),
+    div("truncate", el("strong", "", e.name), hint(summary)), el("time", {title: date(e.time)}, ago(e.time)));
+  });
+  return card("Recent activity", items.length ? div("events", items) :
+    div("empty", icon("history", 24), ctx.status.report ? "No recent application jobs." : "Activity unavailable."));
+}
+
+const jobs = {
+  reconcile: ["Reconcile apps", "Restore unhealthy applications and retry missed notifications.", "refresh-cw"],
+  update: ["Update containers", "Pull and deploy changes for apps with automatic updates enabled.", "boxes"],
+  "os-update": ["Update MicroOS", "Apply host updates. The appliance may reboot.", "server"],
+  "usb-scrub": ["Scrub USB mirror", "Check both members of the mirror for data errors.", "database"],
+};
+
+async function runtime(ctx, body) {
+  if (!ctx.active() || ctx.runtimeLoading) return;
+  clearTimeout(ctx.runtimeTimer);
+  ctx.runtimeLoading = true;
+  ctx.render();
+  try {
+    ctx.release = await api("runtime-update", body);
+    ctx.runtimeError = null;
+  } catch (error) { ctx.runtimeError = error.message; }
+  finally {
+    ctx.runtimeLoading = false;
+    ctx.render();
+    if (ctx.active() && ctx.release?.busy && ctx.release.install?.phase !== "rebooting") {
+      ctx.runtimeTimer = setTimeout(() => runtime(ctx), 4000);
+    }
+  }
+}
+
+function maintenance(ctx) {
+  const release = ctx.release;
+  const install = release?.install;
+  const waiting = ctx.runtimeLoading || release?.busy || install?.phase === "rebooting";
+  const update = async () => {
+    if (await confirmAction("Install " + release.latest + "?", "Home Stack will install in a new snapshot and reboot the appliance.", "Install and reboot")) {
+      runtime(ctx, {action: "install", tag: release.latest});
+    }
+  };
+  return div("stack", card("Home Stack runtime", div("pad stack",
+    div("between wrap", div("", el("strong", "", release ? release.current || "Provisioned build" : "Version unavailable"),
+      hint(release?.available ? release.latest + " available" : release?.latest ? "Up to date" : "Check GitHub for a newer release.")),
+    div("actions", btn(ctx.runtimeLoading ? "Checking…" : "Check for updates", "cloud-download", () =>
+      runtime(ctx, {action: "check"}), "", {disabled: waiting}),
+    release?.available && release.installer && btn("Install and reboot", "download", update, "primary", {disabled: waiting}))),
+    release?.available && !release.installer && alert("Install the first runtime update from a workstation."),
+    install?.phase && alert([install.tag, install.phase, install.error].filter(Boolean).join(" · "), install.error ? "warning" : "info"),
+    ctx.runtimeError && alert(ctx.runtimeError))),
+  card("Maintenance jobs", div("", Object.entries(ctx.status.actions).map(([key, unit]) => {
+    const state = ctx.status.units[unit];
+    const [title, description, glyph] = jobs[key];
+    const running = busy(state) || state?.ActiveState === "active";
+    const loaded = state?.LoadState === "loaded";
+    const failed = state?.ActiveState === "failed";
+    return div("row", div("inline", div("app-icon blue", icon(glyph)), div("", el("strong", "", title), hint(description))),
+      div("actions", badge(!loaded ? "Unavailable" : running ? "Running" : failed ? "Failed" : "Idle", failed ? "bad" : running ? "info" : ""),
+        btn("Run", "play", async event => {
+          const button = event.currentTarget;
+          if (!await confirmAction(title + "?", description, "Run now")) return;
+          button.disabled = true;
+          try {
+            await api("action", {name: key});
+            notify(title + " queued.");
+            ctx.refresh();
+          } catch (error) { notify(error.message, true); }
+          finally { button.disabled = false; }
+        }, "", {disabled: running || !loaded, "aria-label": title})));
+  }))));
+}
+
+function diagnostics(ctx) {
+  const results = div("diagnostic-results");
+  const panel = div("diagnostic-options");
+  const options = {host: ["Host and disks", "hard-drive"], containers: ["Containers", "boxes"], network: ["Network", "network"],
+    timers: ["Timers", "timer"], journal: ["Maintenance journal", "scroll-text"]};
+  function run(key) {
+    ctx.diagnostic = key;
+    for (const item of panel.children) item.setAttribute("aria-pressed", String(item.dataset.key === key));
+    readings(results, "diagnostic", key);
+  }
+  for (const [key, [name, glyph]] of Object.entries(options)) {
+    panel.append(btn(name, glyph, () => run(key), "", {"data-key": key}));
+  }
+  run(ctx.diagnostic || "host");
+  return card("Appliance diagnostics", div("pad stack", panel, results),
+    btn("Run again", "refresh-cw", () => run(ctx.diagnostic)));
+}
+
+function render(ctx) {
+  if (!ctx.active()) return;
+  const {status, session, page, main} = ctx;
+  const setup = session.setup;
+  const title = setup ? "Certificate setup" : pages[page][0];
+  document.title = title + " · Home Stack";
+  const heading = el("h1", "", title);
+  ctx.refreshButton.disabled = !!(ctx.loading || ctx.accessLoading);
+  ctx.refreshButton.classList.toggle("spin", ctx.refreshButton.disabled);
+  ctx.checked.textContent = ctx.loading || ctx.accessLoading ? "Refreshing…" :
+    ctx.updated ? "Updated " + ctx.updated.toLocaleTimeString() : "";
+  if (setup) {
+    main.replaceChildren(heading, accessPage(ctx));
+    return;
+  }
+  for (const anchor of ctx.shell.querySelectorAll("nav a")) {
+    if (anchor.hash === "#" + page) anchor.setAttribute("aria-current", "page");
+    else anchor.removeAttribute("aria-current");
+  }
+  if (!status) {
+    main.replaceChildren(heading, ctx.error ? alert(ctx.error) : div("loading", icon("loader-circle"), "Checking the appliance…"));
+    return;
+  }
+  const list = applications(ctx);
+  ctx.shell.querySelector("#app-count").textContent = list.length;
+  ctx.server.replaceChildren(icon("server", 17), el("strong", "", status.hostname), status.address ? el("span", "", status.address) : "");
+  const add = btn("Add application", "plus", () => addApplication(ctx), "primary");
+  const problems = faults(status);
+  const issues = problems || list.some(a => a.needsAttention) ||
+    Object.values(status.actions).some(unit => status.units[unit]?.ActiveState === "failed");
+  const allHealthy = status.report && !ctx.error && list.every(a => a.tone === "good");
+  const indicator = issues ? badge("Needs attention", "bad") : allHealthy ? badge("All systems operational", "good") : null;
+  const top = div("page-title", div("inline wrap", heading, page === "overview" && indicator),
+    ["overview", "applications"].includes(page) && add);
+  const notices = [ctx.error && alert(ctx.error), status.message && alert(status.message, "info"),
+    ["overview", "diagnostics", "applications"].includes(page) && problems].filter(Boolean);
+  if (page === "diagnostics" && ctx.diagnostics) {
+    ctx.diagnostics.querySelector(".notices").replaceChildren(...notices);
+    return;
+  }
+  const focus = main.contains(document.activeElement) ? document.activeElement : null;
+  const pos = focus?.selectionStart;
+  const detailsOpen = ctx.page === "access" && main.querySelector(".disclosure")?.open;
+  const items = [top, div("notices", notices)];
+  switch (page) {
+    case "overview":
+      items.push(metrics(ctx, list), div("overview-grid",
+        card("Applications", appTable(ctx, list), el("a", {href: "#applications"}, "Manage", icon("arrow-right", 15))),
+        div("stack rail", storage(status), activity(ctx))));
+      break;
+    case "applications": items.push(appsPage(ctx, list)); break;
+    case "access": items.push(accessPage(ctx)); break;
+    case "maintenance": items.push(maintenance(ctx)); break;
+    case "diagnostics":
+      ctx.diagnostics = main;
+      items.push(diagnostics(ctx));
+      break;
+  }
+  main.replaceChildren(...items);
+  if (detailsOpen && main.querySelector(".disclosure")) main.querySelector(".disclosure").open = true;
+  if (focus) {
+    const replacement = focus.name ? main.querySelector('[name="' + CSS.escape(focus.name) + '"]') :
+      focus.ariaLabel && main.querySelector('[aria-label="' + CSS.escape(focus.ariaLabel) + '"]');
+    replacement?.focus({preventScroll: true});
+    if (replacement && pos != null) replacement.setSelectionRange(pos, pos);
+  }
+}
+
+async function refresh(ctx, manual = false) {
+  if (!ctx.active()) return;
+  if (ctx.page === "access" && manual) refreshAccess(ctx);
+  if (ctx.page === "maintenance" && manual) runtime(ctx);
+  if (ctx.session.setup) return;
+  if (ctx.loading) {
+    ctx.refreshAgain = true;
+    return;
+  }
+  clearTimeout(ctx.timer);
+  ctx.loading = true;
+  ctx.refreshButton.disabled = true;
+  ctx.refreshButton.classList.add("spin");
+  if (manual) ctx.checked.textContent = "Refreshing…";
+  try {
+    ctx.status = await api("status");
+    ctx.updated = new Date();
+    ctx.error = null;
+  } catch (error) {
+    ctx.error = error.message + (ctx.status ? " Showing the last successful reading." : "");
+  } finally {
+    ctx.loading = false;
+    if (ctx.active()) {
+      ctx.render();
+      const working = ctx.status && (Object.values(ctx.status.units).some(busy) || !ctx.status.report);
+      const delay = ctx.refreshAgain ? 100 : working ? 4000 : 30000;
+      ctx.refreshAgain = false;
+      ctx.timer = setTimeout(() => { if (!document.hidden) refresh(ctx); }, delay);
+    }
+  }
+}
+
+function navigate(ctx) {
+  if (!ctx || !ctx.active()) return;
+  const name = location.hash.slice(1);
+  ctx.page = ctx.session.setup ? "access" :
+    Object.hasOwn(pages, name) && (name !== "access" || ctx.session.proxy) ? name : "overview";
+  ctx.diagnostics = null;
+  for (const dialog of document.querySelectorAll("dialog")) dialog.close();
+  if (ctx.page === "access") refreshAccess(ctx);
+  if (ctx.page === "maintenance") runtime(ctx);
+  ctx.render();
+  window.scrollTo(0, 0);
+}
+
+function dashboard(session) {
+  const ctx = current = {session, active: () => current === ctx, render: () => render(ctx),
+    refresh: () => refresh(ctx), requests: new Map(), query: "", filter: "all"};
+  ctx.main = el("main", "content");
+  ctx.server = div("server inline", session.setup ? brand() : "Home Stack");
+  ctx.checked = el("span", "checked");
+  ctx.refreshButton = tool("Refresh status", "refresh-cw", () => refresh(ctx, true));
+  const theme = tool("Switch theme", "moon", () => {
+    const dark = document.documentElement.classList.toggle("dark");
+    theme.replaceChildren(icon(dark ? "sun" : "moon", 16));
+    try { localStorage.setItem("theme", dark ? "dark" : "light"); } catch {}
+  });
+  if (document.documentElement.classList.contains("dark")) theme.replaceChildren(icon("sun", 16));
+  const menu = tool("Open menu", "menu", () => ctx.shell.classList.add("menu-open"), {class: "mobile icon-btn"});
+  const header = el("header", "topbar", div("inline", !session.setup && menu, ctx.server),
+    div("inline", ctx.checked, ctx.refreshButton, theme));
+  ctx.shell = div(session.setup ? "setup" : "shell", !session.setup && navigation(ctx),
+    !session.setup && el("button", {class: "scrim", "aria-label": "Dismiss menu", onclick: () => ctx.shell.classList.remove("menu-open")}),
+    div("workspace", header, ctx.main));
+  root.replaceChildren(ctx.shell);
+  navigate(ctx);
+  if (!session.setup) ctx.refresh();
+}
+
+async function init() {
+  try {
+    const session = await api("session");
+    if (session.setup || session.authenticated) dashboard(session);
+    else signIn(session);
+  } catch (error) {
+    root.replaceChildren(div("loading", alert(error.message), btn("Retry", "refresh-cw", init)));
+  }
+}
+try { document.documentElement.classList.toggle("dark", localStorage.getItem("theme") === "dark"); } catch {}
+window.addEventListener("signed-out", () => current && signIn({...current.session, registered: true}, "Sign in again to continue."));
+window.addEventListener("hashchange", () => navigate(current));
+window.addEventListener("keydown", e => { if (e.key === "Escape") current?.shell.classList.remove("menu-open"); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden && current) refresh(current, true); });
+init();

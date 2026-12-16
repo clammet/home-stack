@@ -8,7 +8,7 @@ Application containers continue to use the application's registry and the existi
 
 In the repository's **Settings → General → Releases**, enable **Enable release immutability** before publishing the first runtime release. GitHub locks the published tag and asset and issues a release attestation. [GitHub release immutability](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/establish-provenance-and-integrity/prevent-release-changes)
 
-Push a new version tag such as `v1.0.0` from the commit you want to ship. The runtime release workflow tests and packages that checkout, attaches the archive to a draft, then publishes it. Each new version gets a new tag. [Runtime release workflow](../.github/workflows/runtime-release.yml)
+Push to `main` to publish a runtime release automatically. The workflow tests the pushed commit, increments the patch number from the highest version tag, and attaches the archive to a draft before publishing. A rerun reuses a version already tagged on that commit. To choose a version explicitly, push a tag such as `v1.4.0` on the commit you want to release. Pushing that tag with the commit lets the automatic workflow reuse it. [Runtime release workflow](../.github/workflows/runtime-release.yml)
 
 To build an archive locally for inspection, run this from the checkout.
 

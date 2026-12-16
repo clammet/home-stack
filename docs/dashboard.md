@@ -2,26 +2,58 @@
 
 MicroOS runs the dashboard directly as the `home-stack-dashboard.service` systemd unit under its own unprivileged service account. A separate socket-activated service runs the allowed appliance commands on the host. Passkey registration persists under the dashboard's systemd state directory.
 
-The dashboard shows live app health and deployment generations, recorded faults, bulk storage, and Home Assistant setup progress. PXE Fleet appears under **Applications** when enabled. Diagnostics cover the host and disks, container state, network interfaces and routes, timers, and the current boot's maintenance journal. Journal entries follow the appliance's existing logging settings.
+**Overview** shows application health, CPU and memory use, uptime, disk capacity, recorded faults, and recent controller jobs. Readings refresh every 30 seconds while the page is visible, and more often during maintenance. Use **Refresh status** for an immediate reading. A controller job can temporarily make health readings unavailable.
 
-The **Open client dashboard** link in the PXE Fleet row uses your existing Home Stack passkey session.
-See [Fleet dashboard access](pxe-fleet.md#client-dashboard-access) for configuration and first-time enrollment.
+**Applications** lets you search by name or image and filter by status. Select an application name for its controls, latest update result, Home Assistant setup progress where applicable, and active, pending and previous generations. The arrow next to a healthy web app opens its gateway hostname or its permitted LAN endpoint. The PXE Fleet link uses the existing Home Stack passkey session. See [Fleet dashboard access](pxe-fleet.md#client-dashboard-access).
 
-**Open** links on healthy web applications use their gateway hostname when the subdomain gateway is configured. Other installations link directly to each app's LAN endpoint. **Web access** manages the gateway.
+**Maintenance** runs recovery, automatic container updates, MicroOS updates and, on appliances with a USB mirror, a scrub. An accepted action is queued in systemd. **Diagnostics** runs fixed checks for the host and disks, containers, networking, timers, and the maintenance journal. Each application's **Journal** tab filters the current boot to its lifecycle and update units. Journal entries depend on the appliance logging policy. The recent activity list stores the last 24 controller actions and update results independently of the journal.
 
-The maintenance controls queue the existing recovery, container update, and MicroOS update services. The USB scrub control appears when a USB mirror is configured. An accepted request is queued in systemd. Use **Refresh status** to see the service state and **Maintenance journal** to inspect the result.
+## Add an application
+
+Choose **Add application** from Overview or Applications. The dashboard supports one unprivileged, bridge-networked container per new application. For example, an HTTP service might use these values.
+
+| Field | Example |
+| --- | --- |
+| Application ID | `site` |
+| Container image | `docker.io/library/nginx:stable` |
+| Port mappings | `8088:80/tcp` |
+| Health check | HTTP |
+| Host TCP port | `8088` |
+| Health path | `/` |
+| Container data path | `/data` |
+
+Use a trusted, fully qualified image that runs on the appliance. Pick an unused host port of 1024 or higher. Separate multiple TCP or UDP mappings with commas. The probe must use one of this application's published TCP ports. For HTTP or HTTPS, choose a path that returns 200 on loopback. Use TCP to check whether a non-web service accepts connections. Only apps with an HTTP or HTTPS endpoint appear in Web access.
+
+The data path is a directory **inside the container**. Home Stack manages the backing data generation. A configured bulk pool can also be mounted at `/bulk` on creation. Moving existing bulk data, binding arbitrary host directories, privileged or host-networked containers, and adding multi-container presets require provisioning.
+
+Choose **Deploy application** to save the definition and queue the initial pull and health checks. Verify the result in Applications. On a subdomain gateway the new web port starts blocked. Enable **Direct LAN access** to use the port, or provision a hostname to use gateway HTTPS. The gateway protects the identified web port. Other published ports can be reachable directly. Review all mappings before deployment.
+
+## Edit application settings
+
+Select the gear on an application row. The editor offers the fields supported by that application.
+
+- Include or exclude a container application from scheduled updates. This alone does not restart it.
+- Set, replace or remove custom environment variables on supported containers. Stored values stay on the appliance. Leave a value blank to preserve it, or remove the row to unset it.
+- For ordinary bridge containers, change the data mount, published ports or health probe. Keep the web endpoint fixed when a gateway is configured. Save image changes separately to queue a pull and deployment.
+- Pi-hole exposes upstream DNS servers, DNSSEC, forwarding of single-label queries, the cache optimizer and the web session timeout. Jellyfin accepts existing read-only media directories within configured pools, outside managed application data.
+
+Changes to the container environment or mounts queue a restart. A manually stopped app stays stopped and picks up the settings on its next start. Run an update check after starting to pull a changed image. If an existing deployment fails the new settings check, the controller attempts to restore the previous settings against the same data. This cannot undo changes the app itself made to its files.
+
+Edits update the appliance's private runtime configuration. They do not rewrite the original configuration directory on your workstation. Keep that directory in sync for future rebuilds. The editor does not use application APIs to change accounts or other settings inside running services.
 
 ## Start, stop, or restart an application
 
-Use **Start**, **Stop**, or **Restart** in the application's row. Home Stack applies container actions to the whole application, including database and worker containers in multi-container deployments. A stopped app stays stopped during scheduled maintenance and starts again when you choose **Start** or **Restart**, or when Home Stack reboots.
+Use the row shortcuts or select the application name for **Start**, **Stop**, and **Restart**. Home Stack applies container actions to the whole application, including database and worker containers in multi-container deployments. A stopped app stays stopped during scheduled maintenance and starts again when you choose **Start** or **Restart**, or when Home Stack reboots.
 
 For PXE Fleet, **Restart** restarts `pxe-fleet.service` so it can load the saved Fleet configuration. It also briefly interrupts the client dashboard.
 
 ## Check for application updates
 
-Select **Check for updates** next to an application to pull its configured container images and deploy them if they’ve changed. The selected app may go offline briefly while Home Stack tests the new deployment. If it fails the health checks, Home Stack restores the previous generation. Multi-container apps update as a group.
+Select the cloud download icon or open the application and select **Check for updates** to pull its configured container images and deploy them if they’ve changed. The selected app may go offline briefly while Home Stack tests the new deployment. If it fails the health checks, Home Stack restores the previous generation. Multi-container apps update as a group.
 
 A per-app check queues behind other Home Stack maintenance and runs even if the app has `auto_update` set to `false`. **Update containers** in Maintenance runs the same check as the daily timer for apps with `auto_update` enabled. The Applications list shows the result of the last check. See **Recorded faults** or **Maintenance journal** for failures. If a Transmission update changes the active download generation, the regular recovery job refreshes any linked Jellyfin mounts.
+
+On PXE Fleet, **Check for updates** restarts the service to run its existing image validation and fallback process. It may reuse the local image if the pull fails. With a local-only Fleet image the check is unavailable.
 
 ## Deploy changes to Home Stack
 
@@ -140,7 +172,7 @@ In **Web access**, select an application and add a disabled route. Check the app
 
 Routes and certificate material persist in the `home-stack-proxy` systemd state directory. The privileged operations service validates targets and prefixes, checks the candidate with `nginx -t`, reloads nginx and verifies activation through a loopback probe. Old workers have five seconds to drain, which can interrupt streams. On SELinux hosts the policy service labels the gateway state and listener ports for HTTP and enables `httpd_can_network_connect` at boot. That boolean applies to all host services in the HTTP server domain. SELinux stays enforcing.
 
-If the dashboard reports **Unconfirmed** routes, the running proxy could differ from the saved settings. Remove the 443 forward if necessary and use **Check renewal** to reconcile the configuration. If the dashboard is unavailable, inspect the local setup page and check the units over SSH.
+If the dashboard reports **Out of sync** or **Unconfirmed** routes, the running proxy could differ from the saved settings. Remove the 443 forward if necessary and use **Check renewal** to reconcile the configuration. If the dashboard is unavailable, inspect the local setup page and check the units over SSH.
 
 ```sh
 systemctl status home-stack-proxy-policy.service home-stack-proxy.service
@@ -177,7 +209,7 @@ The dashboard requires device verification at sign-in by default. Set `dashboard
 
 ## Reuse the passkey on a new deployment
 
-Once signed in, select **Export passkey settings**. Save `dashboard-auth.json` inside your private configuration directory as `secrets/dashboard-auth.json` and reference it in `config.json`.
+Once signed in, open **Owner** in the sidebar and select **Export passkey settings**. Save `dashboard-auth.json` inside your private configuration directory as `secrets/dashboard-auth.json` and reference it in `config.json`.
 
 ```json
 {

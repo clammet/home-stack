@@ -49,10 +49,13 @@ CONTROLLER_ACTIONS = {
     **APP_CONTROL_UNITS,
 }
 CORE = {name: (Path("etc/home-stack") / name, 0o644)
-        for name in ("controller.py", "ha_setup.py", "images.py", "storage.py", "web.py")}
+        for name in ("applications.py", "controller.py", "ha_setup.py", "images.py", "storage.py", "web.py")}
 DASHBOARD = {name: (Path("etc/home-stack-dashboard") / name, 0o644)
              for name in ("dashboard.py", "dashboard_config.py", "dashboard_ui/index.html",
-                          "dashboard_ui/dashboard.js", "dashboard_ui/dashboard.css")}
+                          "dashboard_ui/dashboard.js", "dashboard_ui/dashboard.css", "dashboard_ui/ui.js",
+                          "dashboard_ui/apps.js", "dashboard_ui/access.js", "dashboard_ui/lucide.svg",
+                          "dashboard_ui/inter.woff2", "dashboard_ui/licenses.txt")}
+DASHBOARD["dashboard_apps.py"] = (Path("etc/home-stack/dashboard_apps.py"), 0o600)
 DASHBOARD["dashboard_ops.py"] = (Path("etc/home-stack/dashboard_ops.py"), 0o600)
 PROXY = {name: (Path("etc/home-stack") / name, 0o600) for name in ("proxy.py", "gateway.py")}
 JELLYFIN = {name: (Path("etc/home-stack") / name, 0o755) for name in ("jellyfin/ffmpeg", "jellyfin/ffprobe")}
@@ -138,10 +141,15 @@ def read_bundle(bundle, tag, digest):
     expected.add("release.json")
     current = expected | control_units
     updatable = current | {f"runtime/{name}" for name in UPDATER} | {f"units/{UPDATE_UNIT}"}
+    # Workstation installers can also target a release from before the dashboard redesign.
+    additions = {"runtime/applications.py", "runtime/dashboard_apps.py",
+                 *(f"runtime/dashboard_ui/{name}" for name in
+                   ("ui.js", "apps.js", "access.js", "lucide.svg", "inter.woff2", "licenses.txt"))}
+    manifests = (updatable, updatable - additions, current - additions, expected - additions)
     files = archive_files(bundle, digest)
     for name in files.keys() - updatable:
         raise ValueError(f"Unexpected runtime archive entry {name!r}")
-    if files.keys() not in (expected, current, updatable) or json.loads(files["release.json"]) != {"format": 1, "tag": tag}:
+    if files.keys() not in manifests or json.loads(files["release.json"]) != {"format": 1, "tag": tag}:
         raise ValueError("Runtime archive is incomplete or has an unsupported release manifest")
     return files
 
@@ -203,7 +211,8 @@ def install_bundle(bundle, tag, digest, root):
     if any(app["enabled"] and app["kind"] == "jellyfin" for app in config["apps"]):
         selected.update(JELLYFIN)
     for name, (path, mode) in selected.items():
-        replace_file(root / path, files[f"runtime/{name}"], mode)
+        if f"runtime/{name}" in files:
+            replace_file(root / path, files[f"runtime/{name}"], mode)
     variant = "gateway" if "gateway_hosts" in config else "default"
     for name in CONTROLLER_ACTIONS:
         unit = f"units/{variant}/{name}"

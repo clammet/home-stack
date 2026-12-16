@@ -233,9 +233,32 @@ def configure_firewall(settings, services):
     run("nft", "-f", "-", input=gateway.firewall_config(settings, services))
 
 
-def gateway_generation(services, certificate):
+def direct_services(config):
+    settings = {"proxy": {"hosts": config["gateway_hosts"]}}
+    services = gateway_access(settings, web_targets(config["apps"]))
+    return {name for name, service in services.items() if service["direct"]}
+
+
+def register_web_app(settings, config, name):
+    # Serialize with certificate refreshes and service starts. A concurrent
+    # prepare must not drop a new port's deny rule by reading the old config.
+    with (STATE / "routes.lock").open("a") as lock, (STATE / "startup.lock").open("a") as startup:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        fcntl.flock(startup, fcntl.LOCK_EX)
+        services = gateway_access(settings, web_targets(config["apps"]))
+        services[name].update(direct=False, wan=False)
+        configure_firewall(settings, services)
+        atomic_json(STATE / gateway.ACCESS, services)
+        atomic_json(CONFIG, config)
+
+
+def gateway_generation(settings, services, certificate):
     material = certificate.read_bytes() if certificate == STATE / CERTIFICATE else b"bootstrap"
-    return hashlib.sha256(revision(services).encode() + material).hexdigest()
+    # Only mapped services affect nginx. Unmapped ports are controlled by nft.
+    mapped = {k: v for k, v in services.items() if v["host"]}
+    proxy = settings["proxy"]
+    listeners = [settings["origin"], settings["port"], proxy["hosts"], proxy["http_port"], proxy["wan_port"]]
+    return hashlib.sha256(revision([listeners, mapped]).encode() + material).hexdigest()
 
 
 def bootstrap_certificate(settings):
@@ -257,7 +280,7 @@ def bootstrap_certificate(settings):
 def gateway_candidate(settings, targets, services):
     trusted = gateway.trusted_certificate(STATE / CERTIFICATE, settings)
     certificate = STATE / CERTIFICATE if trusted else bootstrap_certificate(settings)
-    version = gateway_generation(services, certificate)
+    version = gateway_generation(settings, services, certificate)
     servers = gateway.nginx_servers(settings, targets, services, certificate.relative_to(STATE), bool(trusted), version)
     return nginx_config_with_servers(servers), version
 
@@ -415,9 +438,9 @@ def status(settings, routes):
               "last": read_json("certificate.json", None), "expires": None, "busy": False, "active": live is not None}
     if "hosts" in proxy:
         parsed = gateway.trusted_certificate(cert, settings)
-        expected = gateway_generation(routes, cert if parsed else STATE / gateway.BOOTSTRAP_CERTIFICATE)
+        expected = gateway_generation(settings, routes, cert if parsed else STATE / gateway.BOOTSTRAP_CERTIFICATE)
         result.update(hostnames=gateway.hostnames(settings), hosts=proxy["hosts"], wan_port=proxy["wan_port"],
-                      wan_ready=bool(parsed and proxy["wan_port"]), current=live == expected)
+                      wan_ready=bool(parsed and proxy["wan_port"]), current=live == expected, lan_networks=proxy["lan_networks"])
         if parsed:
             result["expires"] = parsed.not_valid_after_utc.isoformat()
     else:
@@ -466,11 +489,15 @@ if __name__ == "__main__":
     settings = json.loads(Path(path).read_text())
     if action == "policy":
         configure_ports(settings)
-    elif action == "prepare":
-        prepare(settings, web_targets(json.loads(CONFIG.read_text())["apps"]))
-    elif action == "firewall":
-        targets = web_targets(json.loads(CONFIG.read_text())["apps"])
-        configure_firewall(settings, gateway_access(settings, targets))
+    elif action in ("prepare", "firewall"):
+        # A recovery restart can already hold routes.lock in the parent.
+        with (STATE / "startup.lock").open("a") as startup:
+            fcntl.flock(startup, fcntl.LOCK_EX)
+            targets = web_targets(json.loads(CONFIG.read_text())["apps"])
+            if action == "prepare":
+                prepare(settings, targets)
+            else:
+                configure_firewall(settings, gateway_access(settings, targets))
     elif action in ("test", "request", "renew"):
         certificate(settings, action)
     else:

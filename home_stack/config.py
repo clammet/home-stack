@@ -3,19 +3,21 @@ import base64
 import copy
 import ipaddress
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import os
 import tempfile
 
 from .config_directory import expand, validate_setup
 from .pxe_fleet import (FLEET_CONTROLLER_IMAGE, FLEET_CONTROL_PORT, FLEET_RAM_HTTPS_PORT,
                         THERMOSTAT_RELEASE_ASSET, THERMOSTAT_RELEASE_URL, fleet_ports, serial_suffix)
+from runtime.applications import (COMMON, host_bindings, integer, ip_list, line, registry_reference,
+                                  strings, url, validate_application)
 from runtime.dashboard_config import (DEFAULT_PORT, LOOPBACK, TLS_CERTIFICATE, TLS_KEY,
                                       dashboard_origin, dashboard_tls_context, validate_dashboard_auth)
 from runtime.gateway import listener_ports
 from runtime.images import (IMMICH_DATABASE, IMMICH_REDIS, OPENWISP_RELEASE_REPOSITORY,
-                            deployment_name, image_references, jellyfin_ports, transmission_ports)
-from runtime.storage import UUID_RE, POOL_UUID_KEYS
+                            deployment_name, image_references)
+from runtime.storage import UUID_RE
 from runtime.web import web_endpoints
 import re
 from urllib.parse import urlsplit
@@ -39,10 +41,6 @@ DEFAULTS = {
              {"name": "immich", "kind": "immich"},
              {"name": "opencloud", "kind": "opencloud"}],
 }
-COMMON = {"name": "", "kind": "container", "enabled": True, "auto_update": True,
-          "image": "", "environment": {}, "ports": [], "network": "bridge",
-          "data_path": "/data", "privileged": False, "health": {}, "settings": {},
-          "bulk_pool": None, "seed": None, "setup": None}
 PRESETS = {
     "pihole": {"image": "docker.io/pihole/pihole:latest", "data_path": "/etc/pihole",
                "settings": {"admin_password": "", "web_port": 80,
@@ -87,34 +85,6 @@ def merge(base, override, prefix=""):
     return result
 
 
-def line(value, name, empty=False):
-    if not isinstance(value, str) or (not value and not empty) or any(ord(c) < 32 or ord(c) == 127 for c in value):
-        raise ValueError(f"{name} must be a single line of text")
-    return value
-
-
-def integer(value, low, high, name):
-    if type(value) is not int or not low <= value <= high:
-        raise ValueError(f"{name} must be an integer between {low} and {high}")
-
-
-def strings(value, name):
-    if not isinstance(value, list):
-        raise ValueError(f"{name} must be an array")
-    for item in value:
-        line(item, name)
-
-
-def ip_list(value, name):
-    strings(value, name)
-    if not value:
-        raise ValueError(f"{name} cannot be empty")
-    for item in value:
-        address = ipaddress.IPv4Address(item)
-        if address.is_loopback or address.is_unspecified or address.is_multicast:
-            raise ValueError(f"{name} must use independent unicast DNS servers")
-
-
 def conditional_forwarding(value):
     required = {"server", "domain", "networks"}
     if not isinstance(value, dict) or required - value.keys() or value.keys() - (required | {"unsigned_local_zone"}):
@@ -131,23 +101,6 @@ def conditional_forwarding(value):
     if type(value.get("unsigned_local_zone", False)) is not bool:
         raise ValueError(prefix + "unsigned_local_zone must be boolean")
     return dict(value, networks=[str(network) for network in networks])
-
-
-def url(value, name, https=False):
-    line(value, name)
-    parsed = urlsplit(value)
-    if parsed.scheme not in (("https",) if https else ("http", "https")) or not parsed.hostname or parsed.username or parsed.password:
-        raise ValueError(f"Invalid {name} URL")
-    return parsed
-
-
-def registry_reference(value):
-    ref = line(value, "image")
-    registry = ref.split("/", 1)[0]
-    if (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.:-]*/[a-zA-Z0-9_/.:@-]+", ref)
-            or not ("." in registry or ":" in registry or registry == "localhost")):
-        raise ValueError("Container image must be a fully qualified registry reference")
-    return ref
 
 
 def proxy_config(value, origin, tls):
@@ -392,67 +345,9 @@ def app_config(raw):
     dynamic = {k: raw[k] for k in ("environment", "health", "seed", "setup") if k in raw}
     app = merge(base, {k: v for k, v in raw.items() if k not in dynamic}, "apps.")
     app.update(dynamic)
-    if not re.fullmatch(r"[a-z][a-z0-9-]{0,39}", line(app["name"], "app name")):
-        raise ValueError("Invalid app name")
-    for key in ("enabled", "auto_update", "privileged"):
-        if type(app[key]) is not bool:
-            raise ValueError(f"apps.{key} must be boolean")
-    line(app["image"], "image")
-    for reference in image_references(app).values():
-        registry_reference(reference)
-    if app["network"] not in ("bridge", "host"):
-        raise ValueError("network must be bridge or host")
-    path = PurePosixPath(line(app["data_path"], "data_path"))
-    if not path.is_absolute() or str(path) == "/" or ".." in path.parts or any(c in str(path) for c in ":, "):
-        raise ValueError("data_path must be a container directory")
-    if app["bulk_pool"] is not None:
-        if kind not in ("container", "immich", "opencloud", "transmission") or app["bulk_pool"] not in tuple(POOL_UUID_KEYS):
-            raise ValueError("bulk_pool must select nvme or usb for a generic container, Immich, OpenCloud or Transmission")
-        if kind == "container" and path.parts[1] == "bulk":
-            raise ValueError("A generic app's data_path must be separate from its /bulk mount")
+    validate_application(app)
     if kind == "jellyfin":
         integer(app["settings"]["web_port"], 1, 65535, "jellyfin.web_port")
-        configured_media = []
-        for pool, folder in app["settings"]["media"].items():
-            if folder is not None:
-                if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_. -]*(/[A-Za-z0-9_-][A-Za-z0-9_. -]*)*",
-                                    line(folder, f"jellyfin.media.{pool}")) or folder.split("/")[0] == "apps":
-                    raise ValueError("Jellyfin media must name a relative library directory outside apps/")
-                configured_media.append(pool)
-        transmission = app["settings"]["transmission"]
-        if transmission is not None:
-            line(transmission, "jellyfin.transmission")
-        if app["enabled"] and not (configured_media or transmission):
-            raise ValueError("Jellyfin requires a media directory or a Transmission source")
-    if not isinstance(app["environment"], dict):
-        raise ValueError("environment must be an object of strings")
-    for key, value in app["environment"].items():
-        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
-            raise ValueError("Invalid environment name")
-        line(value, "environment value", empty=True)
-        if key == "TZ" or (kind == "pihole" and (key.startswith("FTLCONF_") or key == "TAIL_FTL_LOG")):
-            raise ValueError("Use timezone/settings for managed environment values")
-        if kind == "immich" and (key.startswith(("DB_", "REDIS_", "POSTGRES_")) or key in {
-            "IMMICH_CONFIG_FILE", "IMMICH_MEDIA_LOCATION", "IMMICH_HOST", "IMMICH_PORT",
-            "IMMICH_WORKERS_INCLUDE", "IMMICH_WORKERS_EXCLUDE", "CREDENTIALS_DIRECTORY",
-            "MACHINE_LEARNING_CACHE_FOLDER", "TRANSFORMERS_CACHE"}):
-            raise ValueError("Immich connection, worker, mount and port environment values are managed")
-        if kind == "opencloud" and (key.startswith(("OC_", "PROXY_", "IDM_", "IDP_", "STORAGE_",
-                                                    "WEB_", "NATS_", "MICRO_", "GATEWAY_", "FRONTEND_"))
-                                    or key == "ADMIN_PASSWORD") and key not in {
-                                        "OC_LOG_LEVEL", "OC_LOG_COLOR", "OC_LOG_PRETTY", "OC_DEFAULT_LANGUAGE"}:
-            raise ValueError("OpenCloud storage, identity, networking and initialization environment values are managed")
-        if kind == "transmission" and key.startswith(("TRANSMISSION_", "TR_")):
-            raise ValueError("Transmission paths and startup settings are managed")
-        if kind == "jellyfin" and key.upper().startswith(("JELLYFIN_", "FFMPEG")):
-            raise ValueError("Jellyfin environment paths and settings are managed")
-    strings(app["ports"], "ports")
-    for port in app["ports"]:
-        match = re.fullmatch(r"(\d+):(\d+)/(tcp|udp)", port)
-        if not match or not all(1 <= int(p) <= 65535 for p in match.groups()[:2]):
-            raise ValueError("Ports must be HOST:CONTAINER/tcp or HOST:CONTAINER/udp")
-    if app["network"] == "host" and app["ports"]:
-        raise ValueError("Host networking cannot use published ports")
     if kind != "container":
         # Preset health, mounts and ports are fixed contracts; don't silently ignore custom values.
         for key in ("data_path", "network", "privileged"):
@@ -535,14 +430,8 @@ def app_config(raw):
         if len(line(p["admin_password"], "Pi-hole admin_password")) < 12:
             raise ValueError("Pi-hole admin_password must contain at least 12 characters")
         integer(p["web_port"], 1, 65535, "web_port")
-        ip_list(p["upstream_dns"], "upstream_dns")
         if p["conditional_forwarding"] is not None:
             p["conditional_forwarding"] = conditional_forwarding(p["conditional_forwarding"])
-        for key in ("dnssec", "domain_needed"):
-            if type(p[key]) is not bool:
-                raise ValueError(f"pihole.{key} must be boolean")
-        integer(p["cache_optimizer"], -1, 86400, "pihole.cache_optimizer")
-        integer(p["web_session_timeout"], 1, 31536000, "pihole.web_session_timeout")
         if p["adlists"] is not None:
             strings(p["adlists"], "adlists")
             for item in p["adlists"]:
@@ -555,18 +444,6 @@ def app_config(raw):
             ipaddress.ip_address(fields[0])
             if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", host) or host.lower().rstrip(".") == "home-stack-health.test" for host in fields[1:]):
                 raise ValueError("Invalid/reserved local record hostname")
-    if kind == "container":
-        h = app["health"]
-        if not isinstance(h, dict):
-            raise ValueError("health must be an object")
-        if h.get("kind") == "http" and set(h) == {"kind", "url"}:
-            parsed = url(h["url"], "health")
-            if parsed.hostname != "127.0.0.1":
-                raise ValueError("HTTP health must check 127.0.0.1 on a host-accessible port")
-        elif h.get("kind") == "tcp" and set(h) == {"kind", "port"}:
-            integer(h["port"], 1, 65535, "health.port")
-        else:
-            raise ValueError("Generic container requires HTTP url or TCP port health check")
     if app["kind"] == "mosquitto":
         users = app["settings"]["users"]
         if not isinstance(users, list) or not users:
@@ -718,33 +595,7 @@ def load(path=None, overrides=()):
             if kind in presets:
                 raise ValueError("Only one enabled instance of each preset is supported")
             presets.add(kind)
-        bindings = app["ports"]
-        if kind == "pihole":
-            bindings = ["53:53/tcp", "53:53/udp", f"{app['settings']['web_port']}:80/tcp"]
-        if kind == "mosquitto":
-            bindings = ["1883:1883/tcp"]
-        if kind == "homeassistant":
-            bindings = ["8123:8123/tcp"]
-        if kind == "immich":
-            bindings = [f"{app['settings']['web_port']}:2283/tcp"]
-        if kind == "opencloud":
-            bindings = [f"{app['settings']['web_port']}:9200/tcp"]
-        if kind == "openwisp":
-            bindings = [f"{app['settings']['web_port']}:443/tcp"]
-        if kind == "transmission":
-            bindings = transmission_ports(app)
-        if kind == "jellyfin":
-            bindings = jellyfin_ports(app)
-        if kind == "container" and app["network"] == "host" and (pxe_ports or dashboard_ports):
-            health = app["health"]
-            if health["kind"] == "http":
-                parsed = urlsplit(health["url"])
-                port = parsed.port or (443 if parsed.scheme == "https" else 80)
-            else:
-                port = health["port"]
-            if (port, "tcp") in (pxe_ports | dashboard_ports):
-                raise ValueError("Conflicting host port")
-        for binding in bindings:
+        for binding in host_bindings(app):
             host, _, protocol = re.split(r"[:/]", binding)
             pair = (int(host), protocol)
             if pair in ports or (config["ssh_authorized_keys"] and pair == (22, "tcp")):
