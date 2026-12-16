@@ -27,21 +27,23 @@
   --gap: 22px;
   --pad: clamp(24px, 2.7vw, 48px);
 }
-:root.dark {
-  color-scheme: dark;
-  --bg: #101724;
-  --surface: #192334;
-  --soft: #1c283d;
-  --nav: #0b1220;
-  --ink: #ebf0fb;
-  --secondary: #b8c6da;
-  --muted: #9eafc7;
-  --line: #2d3b51;
-  --divider: #27354a;
-  --accent: #91afff;
-  --green: #61dfba;
-  --red: #ff989d;
-  --warning: #ffc184;
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #101724;
+    --surface: #192334;
+    --soft: #1c283d;
+    --nav: #0b1220;
+    --ink: #ebf0fb;
+    --secondary: #b8c6da;
+    --muted: #9eafc7;
+    --line: #2d3b51;
+    --divider: #27354a;
+    --accent: #91afff;
+    --green: #61dfba;
+    --red: #ff989d;
+    --warning: #ffc184;
+  }
 }
 * {box-sizing: border-box}
 [hidden], :empty:is(.form-message,.notices,.env-rows,.editor > div:not([class])) {display: none !important}
@@ -120,10 +122,12 @@ button, a, input, select {transition: background-color .15s, color .15s, border-
 .rose {--color: #e65568}
 .amber {--color: #e29823}
 .teal {--color: #0aad88}
-.dark :is(.gauge, .app-icon, .event-mark) {color: color-mix(in srgb,var(--color) 70%,white)}
 .app-icon, .event-mark, .avatar, .brand-mark, .gauge {
   display: grid; place-items: center; width: 38px; height: 38px; border-radius: 11px;
   background: color-mix(in srgb,var(--color) 11%,transparent); color: var(--color); flex: none
+}
+@media (prefers-color-scheme: dark) {
+  :is(.gauge, .app-icon, .event-mark) {color: color-mix(in srgb,var(--color) 70%,white)}
 }
 
 /* Navigation and owner session */

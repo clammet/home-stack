@@ -94,12 +94,14 @@ def fleet_image():
 def overview(config, actions, app_updates, app_controls, services):
     start = cpu_sample()
     units = units_status(services)
+    maintenance_blocked = False
     try:
         result = run(sys.executable, str(CONFIG.with_name("controller.py")), "status", "--no-wait", timeout=30)
     except subprocess.TimeoutExpired:
         report, message = None, "The app health check timed out."
     else:
         report, message = status_report(result)
+        maintenance_blocked = report is None and result.returncode == os.EX_TEMPFAIL
     try:
         address = appliance_ipv4(config["network"])
     except OSError:
@@ -112,6 +114,7 @@ def overview(config, actions, app_updates, app_controls, services):
             import proxy
         direct = proxy.direct_services(config)
     return {"hostname": config["hostname"], "address": address, "report": report, "message": message,
+            "maintenance_blocked": maintenance_blocked,
             "resources": resources(start, report), "pools": dashboard_apps.pools(config),
             "applications": {a["name"]: dashboard_apps.describe(a) for a in config["apps"] if a["enabled"]},
             "fleet_image": fleet_image() if FLEET_UNIT in app_controls else None,

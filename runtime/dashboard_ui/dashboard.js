@@ -176,6 +176,17 @@ const jobs = {
   "usb-scrub": ["Scrub USB mirror", "Check both members of the mirror for data errors.", "database"],
 };
 
+const maintenanceRunning = state => ["activating", "active", "deactivating", "reloading"].includes(state?.ActiveState);
+
+function maintenanceNotice(status) {
+  const running = Object.entries(status.actions)
+    .filter(([, unit]) => maintenanceRunning(status.units[unit]))
+    .map(([key]) => jobs[key][0]);
+  if (!running.length && !status.maintenance_blocked) return null;
+  return alert(div("inline wrap", running.length ? "Running " + running.join(", ") + "." : "Maintenance is running.",
+    el("a", {href: "#maintenance", title: "Open Maintenance", "aria-label": "Open Maintenance"}, icon("arrow-right", 16))), "info");
+}
+
 async function runtime(ctx, body) {
   if (!ctx.active() || ctx.runtimeLoading) return;
   clearTimeout(ctx.runtimeTimer);
@@ -215,11 +226,13 @@ function maintenance(ctx) {
   card("Maintenance jobs", div("", Object.entries(ctx.status.actions).map(([key, unit]) => {
     const state = ctx.status.units[unit];
     const [title, description, glyph] = jobs[key];
-    const running = busy(state) || state?.ActiveState === "active";
+    const running = maintenanceRunning(state);
+    const queued = !running && busy(state);
     const loaded = state?.LoadState === "loaded";
     const failed = state?.ActiveState === "failed";
     return div("row", div("inline", div("app-icon blue", icon(glyph)), div("", el("strong", "", title), hint(description))),
-      div("actions", badge(!loaded ? "Unavailable" : running ? "Running" : failed ? "Failed" : "Idle", failed ? "bad" : running ? "info" : ""),
+      div("actions", badge(!loaded ? "Unavailable" : running ? "Running" : queued ? "Queued" : failed ? "Failed" : "Idle",
+        running || queued ? "info" : failed ? "bad" : ""),
         btn("Run", "play", async event => {
           const button = event.currentTarget;
           if (!await confirmAction(title + "?", description, "Run now")) return;
@@ -230,7 +243,7 @@ function maintenance(ctx) {
             ctx.refresh();
           } catch (error) { notify(error.message, true); }
           finally { button.disabled = false; }
-        }, "", {disabled: running || !loaded, "aria-label": title})));
+        }, "", {disabled: running || queued || !loaded, "aria-label": title})));
   }))));
 }
 
@@ -286,7 +299,8 @@ function render(ctx) {
   const indicator = issues ? badge("Needs attention", "bad") : allHealthy ? badge("All systems operational", "good") : null;
   const top = div("page-title", div("inline wrap", heading, page === "overview" && indicator),
     ["overview", "applications"].includes(page) && add);
-  const notices = [ctx.error && alert(ctx.error), status.message && alert(status.message, "info"),
+  const notices = [ctx.error && alert(ctx.error), maintenanceNotice(status),
+    status.message && !status.maintenance_blocked && alert(status.message, "info"),
     ["overview", "diagnostics", "applications"].includes(page) && problems].filter(Boolean);
   if (page === "diagnostics" && ctx.diagnostics) {
     ctx.diagnostics.querySelector(".notices").replaceChildren(...notices);
@@ -344,7 +358,8 @@ async function refresh(ctx, manual = false) {
     ctx.loading = false;
     if (ctx.active()) {
       ctx.render();
-      const working = ctx.status && (Object.values(ctx.status.units).some(busy) || !ctx.status.report);
+      const working = ctx.status && (!ctx.status.report || Object.values(ctx.status.units).some(busy) ||
+        Object.values(ctx.status.actions).some(unit => maintenanceRunning(ctx.status.units[unit])));
       const delay = ctx.refreshAgain ? 100 : working ? 4000 : 30000;
       ctx.refreshAgain = false;
       ctx.timer = setTimeout(() => { if (!document.hidden) refresh(ctx); }, delay);
@@ -372,15 +387,9 @@ function dashboard(session) {
   ctx.server = div("server inline", session.setup ? brand() : "Home Stack");
   ctx.checked = el("span", "checked");
   ctx.refreshButton = tool("Refresh status", "refresh-cw", () => refresh(ctx, true));
-  const theme = tool("Switch theme", "moon", () => {
-    const dark = document.documentElement.classList.toggle("dark");
-    theme.replaceChildren(icon(dark ? "sun" : "moon", 16));
-    try { localStorage.setItem("theme", dark ? "dark" : "light"); } catch {}
-  });
-  if (document.documentElement.classList.contains("dark")) theme.replaceChildren(icon("sun", 16));
   const menu = tool("Open menu", "menu", () => ctx.shell.classList.add("menu-open"), {class: "mobile icon-btn"});
   const header = el("header", "topbar", div("inline", !session.setup && menu, ctx.server),
-    div("inline", ctx.checked, ctx.refreshButton, theme));
+    div("inline", ctx.checked, ctx.refreshButton));
   ctx.shell = div(session.setup ? "setup" : "shell", !session.setup && navigation(ctx),
     !session.setup && el("button", {class: "scrim", "aria-label": "Dismiss menu", onclick: () => ctx.shell.classList.remove("menu-open")}),
     div("workspace", header, ctx.main));
@@ -398,7 +407,6 @@ async function init() {
     root.replaceChildren(div("loading", alert(error.message), btn("Retry", "refresh-cw", init)));
   }
 }
-try { document.documentElement.classList.toggle("dark", localStorage.getItem("theme") === "dark"); } catch {}
 window.addEventListener("signed-out", () => current && signIn({...current.session, registered: true}, "Sign in again to continue."));
 window.addEventListener("hashchange", () => navigate(current));
 window.addEventListener("keydown", e => { if (e.key === "Escape") current?.shell.classList.remove("menu-open"); });
