@@ -7,7 +7,7 @@ from pathlib import Path
 import shlex
 import shutil
 from .config import proxy_listeners
-from .pxe_fleet import (FLEET_ARCHIVE, QUADLET, THERMOSTAT_PACKAGE,
+from .pxe_fleet import (FLEET_ARCHIVE, FLEET_IMAGE, THERMOSTAT_PACKAGE, THERMOSTAT_SERVER_IP, fleet_quadlet,
                         fleet_ports, fleet_spec, load_image_script, serial_suffix, thermostat_toml)
 from .runtime_bundle import controller_units
 from runtime.dashboard_config import TLS_CERTIFICATE, TLS_KEY
@@ -82,29 +82,60 @@ WantedBy=timers.target
 
 
 def pxe_fleet_seed(config, payload, bundled):
+    fleet = config["pxe_fleet"]
     write(payload, "fleet.yaml", json.dumps(fleet_spec(config), indent=2) + "\n")
-    write(payload, "pxe-fleet.container", QUADLET, 0o644)
-    write(payload, "pxe-fleet-load-image.sh", load_image_script(config["pxe_fleet"]["controller_image"]))
+    write(payload, "pxe-fleet.container", fleet_quadlet(fleet), 0o644)
+    loader = load_image_script(fleet["controller_image"], dashboard=fleet["dashboard"])
     script = """install -d -m 700 /etc/pxe-fleet /var/lib/pxe-fleet
 install -d -m 755 /etc/containers/systemd
 install -m 644 payload/pxe-fleet.container /etc/containers/systemd/
 install -m 600 payload/fleet.yaml /etc/pxe-fleet/
-install -m 700 payload/pxe-fleet-load-image.sh /etc/pxe-fleet/load-image.sh
+install -m 700 payload/pxe-fleet-load-image.sh /etc/home-stack/
 """
     if bundled:
         script += f"install -m 600 /run/home-stack-bootstrap/archives/{FLEET_ARCHIVE} /var/lib/pxe-fleet/bootstrap.tar\n"
-    thermostat = config["pxe_fleet"]["thermostat"]
-    if thermostat is not None:
+    thermostat = fleet["thermostat"]
+    if thermostat is not None and thermostat["serial"] is not None and thermostat["ip"] is not None:
         write(payload, "thermostat.toml", thermostat_toml(config))
         serial = serial_suffix(thermostat["serial"])
-        script += f"""private=/var/lib/pxe-fleet/private
+        if fleet["config"].get("server_ip") is None:
+            script += "install -m 0600 payload/thermostat.toml /etc/home-stack/pxe-fleet-thermostat.toml\n"
+            loader += thermostat_seed(serial, automatic=True)
+        else:
+            script += thermostat_seed(serial)
+    write(payload, "pxe-fleet-load-image.sh", loader)
+    return script
+
+
+def thermostat_seed(serial, *, automatic=False):
+    private = '"$STATE_DIRECTORY/private"' if automatic else '/var/lib/pxe-fleet/private'
+    script = f"""private={private}
 client_data="$private/{serial}"
 thermostat_data="$client_data/{THERMOSTAT_PACKAGE}"
 for path in "$private" "$client_data" "$thermostat_data" "$thermostat_data/config.toml"; do
     test ! -L "$path"
 done
 install -d -m 0700 "$private" "$client_data" "$thermostat_data"
-if [ ! -e "$thermostat_data/config.toml" ]; then
+"""
+    if automatic:
+        # Use Fleet's own resolver in the host network namespace, as the controller will.
+        script += f"""if [ ! -e "$thermostat_data/config.toml" ]; then
+    if fleet_ip=$(timeout 30s podman run --rm --network=host --pull=never -i {FLEET_IMAGE} \
+        python3 -m fleet.server --config /dev/stdin --resolve-server-ip < "$1"); then
+        case "$fleet_ip" in
+            ''|*[!0-9.]*) printf '%s\\n' 'Invalid Fleet address for the thermostat seed.' >&2 ;;
+            *)
+                seed_config=$(mktemp "$thermostat_data/.home-stack-config.XXXXXX")
+                sed 's/^host = "{THERMOSTAT_SERVER_IP}"$/host = "'"$fleet_ip"'"/' \
+                    "$(dirname "$0")/pxe-fleet-thermostat.toml" > "$seed_config"
+                mv -T "$seed_config" "$thermostat_data/config.toml"
+                ;;
+        esac
+    fi
+fi
+"""
+    else:
+        script += """if [ ! -e "$thermostat_data/config.toml" ]; then
     seed_config=$(mktemp "$thermostat_data/.home-stack-config.XXXXXX")
     install -m 0600 payload/thermostat.toml "$seed_config"
     mv -T "$seed_config" "$thermostat_data/config.toml"
@@ -220,7 +251,7 @@ def dashboard_seed(settings, fleet, payload, units):
         source = RUNTIME.parent / "dashboard_ui" / name
         write(dashboard, f"dashboard_ui/{name}", source.read_text(), 0o644)
     write(payload, "dashboard_ops.py", RUNTIME.with_name("dashboard_ops.py").read_text())
-    config = dict(settings, fleet=fleet is not None)
+    config = dict(settings, fleet=fleet is not None, fleet_dashboard=bool(fleet and fleet["dashboard"]))
     tls = config["tls"]
     config["tls"] = tls is not None
     write(payload, "dashboard.json", json.dumps(config, indent=2) + "\n")

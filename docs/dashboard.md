@@ -4,6 +4,9 @@ MicroOS runs the dashboard directly as the `home-stack-dashboard.service` system
 
 The dashboard shows live app health and deployment generations, recorded faults, bulk storage, and Home Assistant setup progress. It can also show PXE Fleet's service status when Fleet is enabled. Diagnostics cover the host and disks, container state, network interfaces and routes, timers, and the current boot's maintenance journal. Journal entries follow the appliance's existing logging settings.
 
+The **Open client dashboard** link in the PXE Fleet row uses your existing Home Stack passkey session.
+See [Fleet dashboard access](pxe-fleet.md#client-dashboard-access) for configuration and first-time enrollment.
+
 **Open** links on healthy web applications use their gateway hostname when the subdomain gateway is configured. Other installations link directly to each app's LAN endpoint. **Web access** manages the gateway.
 
 The maintenance controls queue the existing recovery, container update, and MicroOS update services. The USB scrub control appears when a USB mirror is configured. An accepted request is queued in systemd. Use **Refresh status** to see the service state and **Maintenance journal** to inspect the result.

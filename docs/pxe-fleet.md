@@ -6,7 +6,7 @@ Home Stack can bundle the PXE Fleet controller and start it as a rootful Podman 
 
 Add `pxe_fleet` and a dedicated thermostat MQTT account to your private configuration. The example uses documentation addresses and placeholder credentials. [Configuration example](../examples/configuration/pxe-fleet.example.json)
 
-- Set `pxe_fleet.config.server_ip` to Home Stack's static LAN IPv4 address or DHCP reservation. Set `dns` to reachable resolvers. Add other boards to `pxe_fleet.config.clients` using the normal [Fleet client settings](https://github.com/clammet/pxe-fleet/blob/main/pxe_fleet/DOCS.md). Home Stack places the configuration on the host as `/etc/pxe-fleet/fleet.yaml`. The Fleet parser accepts the generated JSON as YAML.
+- Reserve a stable LAN IPv4 address for the Home Stack Pi. Fleet shares the host's networking. Home Stack uses the appliance's static address when configured. With DHCP, Fleet selects its address from the routes to the configured clients. You can override it with `pxe_fleet.config.server_ip`. Set `dns` to reachable resolvers. Add other boards to `pxe_fleet.config.clients` using the normal [Fleet client settings](https://github.com/clammet/pxe-fleet/blob/main/pxe_fleet/DOCS.md). Home Stack installs the generated Fleet configuration as `fleet.yaml`.
 - Set `pxe_fleet.thermostat.serial` and `ip` to the Pi 2's serial and DHCP reservation. Set `serial_device` relative to the Pi's device directory, preferably `serial/by-id/…` once you know its USB identity. Home Stack generates an Alpine ARMv7 client with a compressed RAM root and automatic SD bootloader updates enabled. Omit the thermostat block for a Fleet-only deployment.
 - The default thermostat source is the latest stable release from `clammet/pxe-mqtt-thermostat`. The optional `bundle_release_url` and `bundle_asset` fields select the release API endpoint and archive filename. Fleet resolves the asset and verifies its SHA-256 on each OS check before staging. Use `bundle_url` and `bundle_sha256` together for a pinned HTTPS bundle.
 - Enable Mosquitto and give the thermostat its own secret file. Set `mqtt_username` to that account. Home Stack seeds `config.toml` under `private/<serial-suffix>/pxe-mqtt-thermostat` in the controller's storage. The root-owned file has mode 0600 and is preserved on subsequent provisioning runs. It uses the appliance time zone and the broker on port 1883. Coordinate credential changes in Mosquitto and the private seed.
@@ -20,8 +20,10 @@ defaults to `ghcr.io/clammet/pxe-fleet:latest`. Both Home Stack builders fetch
 the Linux ARM64 image and bundle it for bootstrap. At each controller service
 start, Home Stack also tries the registry and validates the candidate against
 the installed Fleet configuration before using it. If the registry is
-unavailable or the candidate fails validation, it uses the local controller
-image.
+unavailable or the candidate cannot run, Home Stack uses the local controller
+image. With the Fleet dashboard enabled, a controller that reports a
+configuration error can still start its dashboard and list the fields to fix.
+This requires a controller image with dashboard recovery support.
 
 To assemble the appliance on macOS with the default registry source, run:
 
@@ -45,7 +47,40 @@ to use only the archive. If the thermostat release is unavailable, configure a
 locally built thermostat bundle at a reachable HTTPS URL and supply its SHA-256.
 Both GitHub publishing workflows are disabled by default.
 
-Allow about 20 GB of Fleet build/cache headroom per client OS architecture, plus client storage and other Home Stack data. Adjust `image_size_mib` before assembling the image. Keep the personalized image and seed files private.
+## Client dashboard access
+
+When Home Stack's own dashboard is enabled, sign in with your usual passkey
+and choose **Open client dashboard** in the **PXE Fleet** row. You can also
+bookmark `/fleet/` on the same Home Stack dashboard address. Both monitoring
+and editing require the signed-in Home Stack session.
+
+The PXE Fleet container serves the page and API through a private Unix socket
+that the Home Stack dashboard account can reach. There is no separate Fleet
+web port to open. This uses the appliance's existing dashboard HTTPS or SSH
+tunnel setup. Use a current Fleet controller image that supports the private socket.
+
+Set `pxe_fleet.dashboard` to `false` to hide the client dashboard while keeping
+PXE Fleet running. To opt in explicitly, set it to `true` and enable Home Stack's
+top-level `dashboard` settings. Deployments that used the separate Fleet
+listener settings can remove that block to use the default, or replace it
+with the boolean.
+
+If you already have a Home Stack passkey, use it as usual. With the Home Stack
+gateway, first-time enrollment uses the private code from the gateway's local
+setup page. For direct HTTPS with Fleet enabled and no passkey registered, read
+the code in `fleet-enrollment.json` in the Home Stack dashboard's systemd state
+directory over SSH as an administrator. The file is deleted after enrollment.
+Passkeys available through a trusted synced account can sign in from its other
+devices too.
+
+The dashboard can start while Fleet's boot services are paused. For initial
+setup, the thermostat's serial and IP can be left blank while the dashboard is
+enabled. Complete those fields in the private Home Stack configuration and apply
+the resulting configuration and thermostat seed before commissioning the client.
+
+The client dashboard saves changes to the appliance's generated Fleet config.
+Restart `pxe-fleet.service` to apply them. Carry the changes back to the private
+`config.json` before reprovisioning, which regenerates the installed config.
 
 ## Commission the deployment
 

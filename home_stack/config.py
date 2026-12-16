@@ -282,25 +282,34 @@ def proxy_listeners(dashboard):
 def validate_pxe_fleet(value, config):
     if value is None:
         return
-    fleet = merge({"config": None, "thermostat": None, "controller_image": FLEET_CONTROLLER_IMAGE}, value, "pxe_fleet.")
+    fleet = merge({"config": None, "thermostat": None, "controller_image": FLEET_CONTROLLER_IMAGE,
+                   "dashboard": config["dashboard"] is not None}, value, "pxe_fleet.")
+    if type(fleet["dashboard"]) is not bool:
+        raise ValueError("pxe_fleet.dashboard must be true or false")
+    if fleet["dashboard"] and config["dashboard"] is None:
+        raise ValueError("pxe_fleet.dashboard needs the Home Stack dashboard enabled")
     if fleet["controller_image"] is not None:
         registry_reference(fleet["controller_image"])
     spec = fleet["config"]
     if not isinstance(spec, dict):
         raise ValueError("pxe_fleet.config must contain the PXE Fleet configuration")
-    address = ipaddress.IPv4Address(line(spec.get("server_ip"), "pxe_fleet.config.server_ip"))
-    if address.is_loopback or address.is_multicast or address.is_unspecified or int(address) == 0xffffffff:
-        raise ValueError("PXE Fleet requires a LAN IPv4 address")
     static = config["network"]["address"]
-    if static and address != ipaddress.IPv4Interface(static).ip:
-        raise ValueError("PXE Fleet server_ip must match Home Stack's static address")
+    host_address = ipaddress.IPv4Interface(static).ip if static else None
+    configured = spec.get("server_ip")
+    address = host_address if configured is None else ipaddress.IPv4Address(line(configured, "pxe_fleet.config.server_ip"))
+    if address is not None:
+        if address.is_loopback or address.is_multicast or address.is_unspecified or int(address) == 0xffffffff:
+            raise ValueError("PXE Fleet requires a LAN IPv4 address")
+        if host_address is not None and address != host_address:
+            raise ValueError("PXE Fleet server_ip must match Home Stack's static address")
+        spec["server_ip"] = str(address)
     control_port = spec.get("control_port", FLEET_CONTROL_PORT)
     integer(control_port, 1024, 65535, "pxe_fleet.config.control_port")
     if control_port == 2049:
         raise ValueError("PXE Fleet control_port conflicts with NFS")
     ram_port = spec.get("ram_https_port", FLEET_RAM_HTTPS_PORT)
     integer(ram_port, 1024, 65535, "pxe_fleet.config.ram_https_port")
-    clients = spec.get("clients", [])
+    clients = spec.setdefault("clients", [])
     if not isinstance(clients, list):
         raise ValueError("pxe_fleet.config.clients must be an array")
     serials, addresses, names = set(), {address}, set()
@@ -350,17 +359,20 @@ def validate_pxe_fleet(value, config):
             raise ValueError("thermostat.mqtt_username must name a user of the enabled Mosquitto preset")
         fleet["thermostat"] = thermostat
 
-    if not clients and thermostat is None:
+    if not clients and thermostat is None and not fleet["dashboard"]:
         raise ValueError("PXE Fleet requires at least one client")
     for client in clients + ([thermostat] if thermostat is not None else []):
         if not isinstance(client, dict):
             raise ValueError("PXE Fleet clients must be objects")
-        serial = serial_suffix(client.get("serial"))
-        ip = ipaddress.IPv4Address(line(client.get("ip"), "PXE Fleet client IP"))
+        serial, ip = client.get("serial"), client.get("ip")
+        if serial is not None or not fleet["dashboard"]:
+            serial = serial_suffix(serial)
+        if ip is not None or not fleet["dashboard"]:
+            ip = ipaddress.IPv4Address(line(ip, "PXE Fleet client IP"))
         hostname = line(client.get("hostname"), "PXE Fleet client hostname")
         if not re.fullmatch(r"[a-z][a-z0-9-]{0,62}", hostname):
             raise ValueError("Invalid PXE Fleet client hostname")
-        if serial in serials or ip in addresses or hostname in names:
+        if (serial is not None and serial in serials) or (ip is not None and ip in addresses) or hostname in names:
             raise ValueError("PXE Fleet client serial suffixes, IP addresses and hostnames must be unique")
         serials.add(serial)
         addresses.add(ip)

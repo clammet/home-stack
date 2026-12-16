@@ -1,11 +1,16 @@
 import base64
 from datetime import datetime, timedelta, timezone
 import hashlib
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler
 from importlib.util import find_spec
 import json
 from pathlib import Path
 import subprocess
+from socketserver import UnixStreamServer
 import tempfile
+from threading import Thread
+import time
 import unittest
 from unittest.mock import patch
 
@@ -146,7 +151,6 @@ class DashboardOperationTests(unittest.TestCase):
         run.assert_called_once_with("systemctl", "--no-ask-password", "--no-block", "start", "--",
                                     "home-stack-update.service")
 
-
     @patch("runtime.dashboard_ops.run")
     def test_manual_updates_only_queue_enabled_apps_by_exact_name(self, run):
         run.return_value = subprocess.CompletedProcess([], 0)
@@ -163,6 +167,92 @@ class DashboardOperationTests(unittest.TestCase):
 
 @unittest.skipUnless(find_spec("fido2"), "requires the dashboard's FIDO2 dependency")
 class DashboardPasskeyTests(unittest.TestCase):
+    def test_fleet_http_requires_active_owner_session_and_same_origin_edits(self):
+        from runtime.dashboard import DashboardServer
+
+        forwarded = []
+
+        class FleetBackend(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.respond()
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.respond()
+
+            def respond(self):
+                forwarded.append((self.command, self.path, self.headers.get("Cookie"), self.headers.get("Origin")))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"clients":[]}')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            socket_dir = root / "pxe-fleet-dashboard"
+            socket_dir.mkdir()
+            origin = "http://localhost:8765"
+            settings = {"origin": origin, "port": 0, "auth": None, "fleet_dashboard": True}
+            with UnixStreamServer(str(socket_dir / "dashboard.sock"), FleetBackend) as fleet:
+                assets = Path(__file__).resolve().parents[1] / "runtime/dashboard_ui"
+                with DashboardServer(settings, root, root / "ops.sock", assets) as dashboard:
+                    threads = [Thread(target=server.serve_forever) for server in (fleet, dashboard)]
+                    for thread in threads:
+                        thread.start()
+                    try:
+                        connection = HTTPConnection("127.0.0.1", dashboard.server_port, timeout=3)
+                        self.addCleanup(connection.close)
+
+                        def call(method, path, *, cookie=None, request_origin=origin):
+                            headers = {"Host": "localhost:8765", "Origin": request_origin}
+                            if cookie:
+                                headers["Cookie"] = f"{dashboard.auth.cookie}={cookie}"
+                            if method == "POST":
+                                headers["Content-Type"] = "application/json"
+                            connection.request(method, path, b"{}" if method == "POST" else None, headers)
+                            response = connection.getresponse()
+                            return response.status, response.read()
+
+                        self.assertEqual(call("GET", "/fleet/")[0], 303)
+                        self.assertEqual(call("GET", "/fleet/app.js")[0], 401)
+                        self.assertEqual(call("GET", "/fleet/api/fleet")[0], 401)
+                        self.assertEqual(call("POST", "/fleet/api/fleet")[0], 401)
+                        self.assertEqual(forwarded, [])
+
+                        dashboard.auth.sessions["owner"] = (time.monotonic() + 60, None)
+                        self.assertEqual(call("GET", "/fleet/api/fleet", cookie="owner"),
+                                         (200, b'{"clients":[]}'))
+                        self.assertEqual(call("POST", "/fleet/api/fleet", cookie="owner",
+                                              request_origin="https://other.example.net")[0], 403)
+                        self.assertEqual(call("POST", "/fleet/api/fleet", cookie="owner")[0], 200)
+                        self.assertEqual(call("GET", "/fleet//api/fleet", cookie="owner")[0], 404)
+                        self.assertEqual(forwarded, [("GET", "/api/fleet", None, None),
+                                                     ("POST", "/api/fleet", None, "http://localhost")])
+                        self.assertEqual(call("POST", "/api/logout", cookie="owner")[0], 200)
+                        self.assertEqual(call("GET", "/fleet/api/fleet", cookie="owner")[0], 401)
+                    finally:
+                        dashboard.shutdown()
+                        fleet.shutdown()
+                        for thread in threads:
+                            thread.join()
+
+    def test_first_https_enrollment_with_fleet_requires_a_private_code(self):
+        from runtime.dashboard import DashboardServer, RequestError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            settings = {"origin": "https://stack.example.net", "port": 0, "auth": None, "fleet_dashboard": True}
+            assets = Path(__file__).resolve().parents[1] / "runtime/dashboard_ui"
+            with DashboardServer(settings, state, state / "ops.sock", assets) as server:
+                with self.assertRaises(RequestError):
+                    server.auth.begin()
+                code_file = state / "fleet-enrollment.json"
+                self.assertEqual(code_file.stat().st_mode & 0o777, 0o600)
+                self.assertTrue(server.auth.begin(json.loads(code_file.read_text())["code"])["registering"])
+
     def test_signed_assertion_works_after_import_and_cannot_be_replayed(self):
         from cryptography.hazmat.primitives import hashes
         from cryptography.hazmat.primitives.asymmetric import ec

@@ -1,6 +1,7 @@
 """Home Stack appliance dashboard for a single passkey owner."""
 import argparse
 from hashlib import sha256
+from http.client import HTTPConnection, HTTPException
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import IPv4Address
@@ -35,12 +36,30 @@ ASSETS = {
     "/dashboard.css": ("dashboard.css", "text/css; charset=utf-8"),
     "/dashboard.js": ("dashboard.js", "text/javascript; charset=utf-8"),
 }
+FLEET_ROUTES = {
+    "/": "text/html",
+    "/style.css": "text/css",
+    "/app.js": "text/javascript",
+    "/art.svg": "image/svg+xml",
+    "/api/fleet": "application/json",
+}
 
 
 class RequestError(Exception):
     def __init__(self, status, message):
         super().__init__(message)
         self.status = status
+
+
+class FleetConnection(HTTPConnection):
+    def __init__(self, path):
+        super().__init__("localhost", timeout=10)
+        self.path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(str(self.path))
 
 
 def write_auth(path, value):
@@ -111,7 +130,7 @@ class Passkeys:
             registering = self.credential is None
             if registering and self.enrollment_code and not (
                     isinstance(code, str) and code.isascii() and secrets.compare_digest(code, self.enrollment_code)):
-                raise RequestError(403, "Enter the enrollment code from the local setup page.")
+                raise RequestError(403, "Enter your private enrollment code.")
             user_id = secrets.token_bytes(32) if registering else auth_bytes(self.settings["user_id"], 32, 32)
             if registering:
                 options, state = self.fido.register_begin(
@@ -173,7 +192,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def reply(self, status, payload, content_type, headers=()):
+    def reply(self, status, payload, content_type, headers=(), *, images=False):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))
@@ -181,7 +200,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; "
-                         "connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+                         "connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+                         + ("; img-src 'self'" if images else ""))
         for key, value in headers:
             self.send_header(key, value)
         self.end_headers()
@@ -221,6 +241,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def route(self, auth, token):
         path = self.path
+        if path == "/fleet" or path.startswith("/fleet/"):
+            if self.server.fleet_socket is None or self.server.setup_only:
+                raise RequestError(404, "Page not found.")
+            if not auth.signed_in(token):
+                if self.command == "GET" and path in ("/fleet", "/fleet/"):
+                    self.reply(303, b"", "text/plain", [("Location", "/")])
+                    return
+                raise RequestError(401, "Sign in with your Home Stack passkey.")
+            if self.command == "GET" and path == "/fleet":
+                self.reply(308, b"", "text/plain", [("Location", "/fleet/")])
+                return
+            self.fleet_route(path.removeprefix("/fleet"))
+            return
         if self.command == "GET":
             if path in self.server.assets:
                 payload, mime = self.server.assets[path]
@@ -229,7 +262,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/session":
                 self.send_json(200, {"authenticated": not self.server.setup_only and auth.signed_in(token),
                                      "registered": auth.credential is not None, "setup": self.server.setup_only,
-                                     "proxy": self.server.proxy})
+                                     "proxy": self.server.proxy,
+                                     "fleet_dashboard": self.server.fleet_socket is not None and not self.server.setup_only,
+                                     "code_required": auth.enrollment_code is not None and auth.credential is None})
                 return
         data = self.read_json() if self.command == "POST" else None
         if self.server.setup_only:
@@ -243,6 +278,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/passkey/complete":
                 session = auth.complete(data.get("flow"), data.get("credential"))
+                if session is None and self.server.enrollment_path:
+                    self.server.enrollment_path.unlink(missing_ok=True)
                 headers = [("Set-Cookie", auth.session_cookie(session))] if session else []
                 self.send_json(200, {"authenticated": session is not None}, headers)
                 return
@@ -270,6 +307,31 @@ class Handler(BaseHTTPRequestHandler):
             self.operation(("action:" if path == "/api/action" else "diagnostic:") + key)
         else:
             raise RequestError(404, "Page not found.")
+
+    def fleet_route(self, path):
+        mime = FLEET_ROUTES.get(path)
+        headers, body = {}, None
+        if mime is None or (self.command == "POST" and path != "/api/fleet"):
+            raise RequestError(404, "Page not found.")
+        if self.command == "POST":
+            body = json.dumps(self.read_json(), ensure_ascii=False).encode()
+            headers = {"Content-Type": "application/json", "Origin": "http://localhost", "X-PXE-Dashboard": "1"}
+        connection = FleetConnection(self.server.fleet_socket)
+        try:
+            connection.request(self.command, path, body, headers)
+            with connection.getresponse() as response:
+                payload = response.read(MAX_REPLY + 1)
+                status = response.status
+                content_type = response.headers.get_content_type()
+            if not (status == 200 or 400 <= status < 500) or len(payload) > MAX_REPLY:
+                raise ValueError
+            if content_type != (mime if status == 200 else "application/json"):
+                raise ValueError
+        except (OSError, ValueError, HTTPException):
+            raise RequestError(503, "The PXE Fleet dashboard is unavailable. Check the controller service.") from None
+        finally:
+            connection.close()
+        self.reply(status, payload, f"{content_type}; charset=utf-8", images=True)
 
     def proxy_route(self, path, data):
         if self.command == "GET" and path == "/api/proxy":
@@ -326,6 +388,9 @@ class DashboardServer(ThreadingHTTPServer):
         self.tls = tls
         self.proxy = bool(settings.get("proxy"))
         self.setup_only = setup_auth is not None
+        self.fleet_socket = (ops_socket.with_name("pxe-fleet-dashboard") / "dashboard.sock"
+                             if settings.get("fleet_dashboard") and not self.setup_only else None)
+        self.enrollment_path = None
         port = settings["port"]
         if self.setup_only:
             # Access depends on the listening socket, never the source address or forwarded headers.
@@ -340,9 +405,16 @@ class DashboardServer(ThreadingHTTPServer):
                 existing = json.loads(auth_path.read_text())
                 if isinstance(existing, dict) and existing.get("rp_id") != hostname:
                     auth_path = state / ("auth-" + sha256(hostname.encode()).hexdigest() + ".json")
-            self.auth = Passkeys(settings["origin"], auth_path, settings["auth"], require_code=self.proxy,
+            private_enrollment = self.fleet_socket is not None and not self.proxy and settings["origin"].startswith("https:")
+            self.auth = Passkeys(settings["origin"], auth_path, settings["auth"], require_code=self.proxy or private_enrollment,
                                  user_verification=settings.get("user_verification", "required"))
             self.origin = self.auth.origin
+            if private_enrollment:
+                self.enrollment_path = state / "fleet-enrollment.json"
+                if self.auth.credential is None:
+                    write_auth(self.enrollment_path, {"code": self.auth.enrollment_code})
+                else:
+                    self.enrollment_path.unlink(missing_ok=True)
         self.assets = {route: ((assets / name).read_bytes(), mime) for route, (name, mime) in ASSETS.items()}
         self.ops_socket = ops_socket
         self.slots = BoundedSemaphore(16)

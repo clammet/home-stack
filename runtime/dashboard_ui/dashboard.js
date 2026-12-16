@@ -5,6 +5,8 @@ const passkeyButton = byId("passkey");
 const refreshButton = byId("refresh");
 let setupOnly = false;
 let hasProxy = false;
+let hasFleetDashboard = false;
+let needsEnrollmentCode = false;
 let gateway;
 let certificateTimer;
 let appUpdateTimer;
@@ -50,7 +52,7 @@ function showSignIn(registered) {
   byId("sign-in").hidden = false;
   for (const id of ["applications", "faults", "storage", "maintenance", "diagnostics", "certificate", "routes",
     "service-routes", "target", "setup-code"]) byId(id).replaceChildren();
-  byId("enrollment").hidden = registered || !hasProxy;
+  byId("enrollment").hidden = registered || !needsEnrollmentCode;
   byId("code").value = "";
   message("app-update-message");
   message("maintenance-message");
@@ -255,6 +257,11 @@ function serviceEntry(key, unit, state) {
   const busy = unitBusy(state);
   text.append(element("h3", label), badge(summary, active === "failed" ? "attention" : busy ? "good" : ""));
   row.append(text);
+  if (key === "fleet" && hasFleetDashboard) {
+    const link = element("a", "Open client dashboard");
+    link.href = "/fleet/";
+    row.append(link);
+  }
   if (confirmation) {
     const button = element("button", "Run");
     button.type = "button";
@@ -520,6 +527,8 @@ api("/api/session")
   .then(session => {
     setupOnly = session.setup;
     hasProxy = session.proxy;
+    hasFleetDashboard = session.fleet_dashboard;
+    needsEnrollmentCode = session.code_required;
     if (setupOnly || session.authenticated) showDashboard();
     else showSignIn(session.registered);
   })

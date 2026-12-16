@@ -1,5 +1,6 @@
 """Build-time contracts for the PXE Fleet Quadlet and Pi thermostat."""
 import json
+from os import EX_CONFIG
 import re
 from shlex import quote
 
@@ -12,6 +13,7 @@ THERMOSTAT_PACKAGE = "pxe-mqtt-thermostat"
 THERMOSTAT_RELEASE_URL = "https://api.github.com/repos/clammet/pxe-mqtt-thermostat/releases/latest"
 THERMOSTAT_RELEASE_ASSET = "pxe-mqtt-thermostat-alpine.tar.gz"
 THERMOSTAT_ID = 2235
+THERMOSTAT_SERVER_IP = "@FLEET_SERVER_IP@"
 
 
 def serial_suffix(value):
@@ -41,7 +43,7 @@ def fleet_spec(config):
     else:
         bundle = {"release_url": thermostat["bundle_release_url"], "asset": thermostat["bundle_asset"]}
     client = {
-        "serial": serial_suffix(thermostat["serial"]),
+        "serial": serial_suffix(thermostat["serial"]) if thermostat["serial"] is not None else None,
         "ip": thermostat["ip"],
         "hostname": thermostat["hostname"],
         "model": "pi2",
@@ -49,6 +51,10 @@ def fleet_spec(config):
         "sd_updates": True,
         "ram_root_size": "256M",
         "ram_data_size": "8M",
+        "boot_options": [
+            "dtparam=i2c_arm=on,i2c_arm_baudrate=100000",
+            "dtoverlay=i2c-sensor,sht4x",
+        ],
         "alpine": {
             "packages": ["py3-paho-mqtt", "py3-pyserial"],
             "services": [THERMOSTAT_PACKAGE],
@@ -68,7 +74,7 @@ def thermostat_toml(config):
     password = next(user["password"] for user in broker["settings"]["users"] if user["username"] == username)
     device = {key: thermostat[key] for key in ("device_id", "name", "serial_device")}
     device["timezone"] = config["timezone"]
-    mqtt = {"host": fleet["config"]["server_ip"], "port": 1883, "username": username,
+    mqtt = {"host": fleet["config"].get("server_ip") or THERMOSTAT_SERVER_IP, "port": 1883, "username": username,
             "password": password, "tls": False}
     # JSON's string escaping is also TOML basic string escaping for single-line text.
     def fields(values):
@@ -77,7 +83,17 @@ def thermostat_toml(config):
 
 
 # Keep the container contract aligned with PXE Fleet's deploy/pxe-fleet.container.
-QUADLET = f"""[Unit]
+def fleet_quadlet(fleet):
+    dashboard = fleet["dashboard"]
+    config_mode = "rw" if dashboard else "ro"
+    socket_dir = "%t/pxe-fleet-dashboard"
+    socket_settings = (f"Volume={socket_dir}:/run/pxe-fleet-dashboard:rw\n"
+                       "Environment=PXE_FLEET_DASHBOARD_SOCKET=/run/pxe-fleet-dashboard/dashboard.sock\n"
+                       if dashboard else "")
+    runtime_settings = ("RuntimeDirectory=pxe-fleet-dashboard\n"
+                        f"ExecStartPre=/usr/bin/install -d -m 2750 -g home-stack-dashboard {socket_dir}\n"
+                        if dashboard else "")
+    return f"""[Unit]
 Description=Raspberry Pi PXE Fleet
 Wants=network-online.target
 After=network-online.target
@@ -89,16 +105,17 @@ ContainerName=pxe-fleet
 Network=host
 UserNS=host
 PodmanArgs=--privileged --pull=never
-Volume=%E/pxe-fleet/fleet.yaml:/config/fleet.yaml:ro
+Volume=%E/pxe-fleet:/config:{config_mode}
 Volume=%S/pxe-fleet:/data/fleet
-LogDriver=k8s-file
+Environment=PXE_FLEET_DASHBOARD_BIND=off
+{socket_settings}LogDriver=k8s-file
 LogOpt=max-size=10mb
 StopTimeout=25
 
 [Service]
 StateDirectory=pxe-fleet
 StateDirectoryMode=0700
-ExecStartPre=/bin/sh %E/pxe-fleet/load-image.sh
+{runtime_settings}ExecStartPre=/bin/sh %E/home-stack/pxe-fleet-load-image.sh %E/pxe-fleet/fleet.yaml
 ExecStartPre=modprobe loop
 ExecStartPre=-modprobe nfsd
 Restart=on-failure
@@ -122,18 +139,26 @@ fi
 """
 
 
-def load_image_script(reference):
+def load_image_script(reference, *, dashboard=False):
     if reference is None:
         return LOAD_IMAGE
+    success = f"0|{EX_CONFIG}" if dashboard else "0"
     return LOAD_IMAGE + f"""
 reference={quote(reference)}
-config_file="$(dirname "$0")/fleet.yaml"
+config_file="$1"
+validate_candidate() {{
+    result=0
+    timeout 30s podman run --rm --network=none --pull=never -i "$candidate" \
+        python3 -m fleet.server --config /dev/stdin --validate < "$config_file" || result=$?
+    case "$result" in
+        {success}) return 0 ;;
+        *) return "$result" ;;
+    esac
+}}
 if candidate=$(timeout 60s podman pull --quiet --retry=0 --platform linux/arm64 "$reference") &&
     [ -n "$candidate" ] &&
     [ "$(podman image inspect --format '{{{{.Os}}}}/{{{{.Architecture}}}}' "$candidate")" = linux/arm64 ] &&
-    timeout 30s podman run --rm --network=none --pull=never -i "$candidate" \
-        python3 -m fleet.server --config /dev/stdin --validate < "$config_file" &&
-    podman tag "$candidate" {FLEET_IMAGE}; then
+    validate_candidate && podman tag "$candidate" {FLEET_IMAGE}; then
     printf '%s\n' "Using PXE Fleet image from $reference"
 else
     printf '%s\n' "Could not use PXE Fleet image from $reference. Trying the local controller image." >&2
