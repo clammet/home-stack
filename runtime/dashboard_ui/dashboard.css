@@ -156,6 +156,7 @@ button, a, input, select {transition: background-color .15s, color .15s, border-
 .workspace {margin-left: var(--sidebar)}
 .topbar {display: flex; align-items: center; justify-content: space-between; background: var(--surface); border-bottom: 1px solid var(--line); min-height: 66px; padding: 0 var(--pad)}
 .topbar .icon-btn {border: 1px solid var(--line); width: 33px; height: 33px}
+.poweroff-progress {display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: 6px 22px; list-style: none; margin: 0; padding: 0}
 .server {font-size: 13px; color: var(--secondary)}
 .server strong {color: var(--ink); font-weight: 600}
 .server span {border-left: 1px solid var(--line); padding-left: 12px; font-size: 12.5px; color: var(--muted)}

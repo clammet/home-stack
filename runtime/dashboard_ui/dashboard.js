@@ -11,6 +11,7 @@ function signIn(session, message) {
   clearTimeout(current?.timer);
   clearTimeout(current?.accessTimer);
   clearTimeout(current?.runtimeTimer);
+  clearTimeout(current?.poweroffTimer);
   current = null;
   for (const dialog of document.querySelectorAll("dialog")) dialog.close();
   notify();
@@ -113,11 +114,13 @@ function metrics(ctx, list) {
   const {cpu, memory, cores, uptime: seconds} = ctx.status.resources;
   const up = list.filter(a => a.healthy).length;
   const today = seconds == null ? "" : new Date(Date.now() - seconds * 1000).toLocaleDateString(undefined, {month: "short", day: "numeric"});
-  const known = !!ctx.status.report;
+  const known = list.filter(a => a.healthy != null || a.stopped || a.failed).length;
+  const unknown = list.length - known;
   return div("metrics",
-    metric("Applications", known ? [up, el("span", "", " / " + list.length)] : null,
-      known ? (up === list.length ? "All healthy" : (list.length - up) + " not healthy") : "Checking health", "boxes", "teal",
-      known && list.length ? up * 100 / list.length : null),
+    metric("Applications", known || !list.length ? [up, el("span", "", " / " + list.length)] : null,
+      unknown ? unknown + " awaiting health readings" : !known ? "No applications" :
+        up === known ? "All healthy" : (known - up) + " not healthy", "boxes", "teal",
+      known && !unknown ? up * 100 / known : null),
     metric("CPU usage", cpu == null ? null : cpu + "%", cores && cores + " logical cores", "cpu", "blue", cpu),
     metric("Memory", memory && percent(memory) + "%", memory && bytes(memory.used) + " of " + bytes(memory.total), "memory-stick", "purple", percent(memory)),
     metric("Uptime", seconds != null ? uptime(seconds) : null, today && "Since " + today, "clock-3", "amber"));
@@ -133,7 +136,7 @@ function storage(status) {
     return div("disk", div("between", div("inline", icon(name === "system" ? "hard-drive" : "database", 16),
       el("strong", "", label)), disk && el("span", "", usage + "%")),
     disk ? [el("progress", {max: disk.total, value: disk.used, class: usage >= 90 ? "high" : "", "aria-label": label}),
-      hint(bytes(disk.used) + " used of " + bytes(disk.total))] :
+      hint(bytes(disk.used) + " used of " + bytes(disk.total)), state && state !== "mounted" && hint(state)] :
       hint(state && state !== "mounted" ? state : "Capacity unavailable"));
   });
   return card("Storage", div("pad stack", items),
@@ -179,6 +182,7 @@ const jobs = {
   update: ["Update containers", "Pull and deploy changes for apps with automatic updates enabled.", "boxes"],
   "os-update": ["Update MicroOS", "Apply host updates. The appliance may reboot.", "server"],
   "usb-scrub": ["Scrub USB mirror", "Check both members of the mirror for data errors.", "database"],
+  poweroff: ["Power off"],
 };
 
 const maintenanceRunning = state => ["activating", "active", "deactivating", "reloading"].includes(state?.ActiveState);
@@ -203,9 +207,66 @@ function maintenanceNotice(status) {
   const running = Object.entries(status.actions)
     .filter(([, unit]) => maintenanceRunning(status.units[unit]))
     .map(([key]) => jobs[key][0]);
-  if (!running.length && !status.maintenance_blocked) return null;
-  return alert(div("inline wrap", running.length ? "Running " + running.join(", ") + "." : "Maintenance is running.",
+  if (!running.length) return null;
+  return alert(div("inline wrap", "Running " + running.join(", ") + ".",
     el("a", {href: "#maintenance", title: "Open Maintenance", "aria-label": "Open Maintenance"}, icon("arrow-right", 16))), "info");
+}
+
+const poweroffActive = phase => ["queued", "stopping", "powering-off"].includes(phase);
+const stopLabels = {pending: "Waiting", stopping: "Stopping", stopped: "Stopped", failed: "Stop failed"};
+
+function poweroffNotice(ctx, list) {
+  const {phase, apps, error} = ctx.poweroff || {};
+  if (!phase || phase === "idle") return null;
+  const message = {queued: "Power-off queued. Waiting for the controller.", stopping: "Stopping applications before power-off.",
+    "powering-off": "Applications stopped. Powering off the appliance…", failed: error}[phase];
+  return alert(div("stack small", el("p", {role: "status"}, message),
+    ctx.poweroffDisconnected && hint("Dashboard connection lost. Showing the last shutdown reading."),
+    Object.keys(apps).length > 0 && el("ul", "poweroff-progress", Object.entries(apps).map(([name, state]) =>
+      el("li", "between", list.find(app => app.name === name)?.label || (name === "pxe-fleet.service" ? "PXE Fleet" : name),
+        badge(stopLabels[state], state === "failed" ? "bad" : state === "stopping" ? "info" : "")))),
+    phase === "failed" && el("a", {href: jobDiagnosticLink("poweroff")}, "Shutdown journal", icon("arrow-right", 15))),
+  phase === "failed" ? "warning" : "info");
+}
+
+async function pollPoweroff(ctx) {
+  if (!ctx.active() || ctx.poweroffPolling) return;
+  clearTimeout(ctx.poweroffTimer);
+  ctx.poweroffTimer = null;
+  ctx.poweroffPolling = true;
+  try {
+    ctx.poweroff = await api("poweroff");
+    ctx.poweroffDisconnected = false;
+  } catch {
+    ctx.poweroffDisconnected = true;
+  } finally {
+    ctx.poweroffPolling = false;
+    if (ctx.active()) {
+      if (poweroffActive(ctx.poweroff?.phase)) {
+        ctx.poweroffTimer = setTimeout(() => pollPoweroff(ctx), 1000);
+      }
+      ctx.render();
+    }
+  }
+}
+
+async function requestPoweroff(ctx) {
+  if (!await confirmAction("Power off the appliance?", "Home Stack will stop its applications and then turn off the appliance.",
+    "Power off", true) || !ctx.active() || ctx.poweroffRequest) return;
+  ctx.poweroffRequest = true;
+  ctx.render();
+  try {
+    ctx.poweroff = await api("poweroff", {confirm: true});
+    if (ctx.active()) {
+      pollPoweroff(ctx);
+      ctx.refresh();
+    }
+  } catch (error) {
+    if (ctx.active()) notify(error.message, true);
+  } finally {
+    ctx.poweroffRequest = false;
+    ctx.render();
+  }
 }
 
 async function runtime(ctx, body) {
@@ -295,7 +356,7 @@ function diagnosticProblems(ctx, list) {
 }
 
 function jobDiagnostic(status, key, list) {
-  const unit = status.actions[key];
+  const unit = key === "poweroff" ? "home-stack-poweroff.service" : status.actions[key];
   const state = status.units[unit];
   const [label, tone] = jobStatus(state);
   const outcome = unitOutcome(state);
@@ -331,7 +392,7 @@ function appDiagnostic(ctx, app) {
 function diagnostics(ctx, list) {
   const [view, key] = ctx.diagnostic;
   const app = view === "app" && list.find(a => a.name === key);
-  const job = view === "job" && Object.hasOwn(ctx.status.actions, key);
+  const job = view === "job" && (key === "poweroff" || Object.hasOwn(ctx.status.actions, key));
   const check = Object.hasOwn(diagnosticChecks, view);
   const selected = check ? view : "";
   const options = div("diagnostic-options", Object.entries({problems: ["Problems", "triangle-alert"], ...diagnosticChecks})
@@ -340,7 +401,7 @@ function diagnostics(ctx, list) {
   const summary = div("diagnostic-summary");
   ctx.updateDiagnostic = nextList => {
     const nextApp = app && nextList.find(a => a.name === key);
-    const content = check ? null : job && Object.hasOwn(ctx.status.actions, key) ? jobDiagnostic(ctx.status, key, nextList) :
+    const content = check ? null : job ? jobDiagnostic(ctx.status, key, nextList) :
       nextApp ? appDiagnostic(ctx, nextApp) : diagnosticProblems(ctx, nextList);
     if (content && !summary.firstChild?.isEqualNode(content)) summary.replaceChildren(content);
   };
@@ -363,6 +424,8 @@ function render(ctx) {
   const heading = el("h1", "", title);
   ctx.refreshButton.disabled = !!(ctx.loading || ctx.accessLoading);
   ctx.refreshButton.classList.toggle("spin", ctx.refreshButton.disabled);
+  const shuttingDown = ctx.poweroffRequest || poweroffActive(ctx.poweroff?.phase);
+  if (ctx.poweroffButton) ctx.poweroffButton.disabled = !ctx.poweroff?.available || shuttingDown || !!ctx.error;
   ctx.checked.textContent = ctx.loading || ctx.accessLoading ? "Refreshing…" :
     ctx.updated ? "Updated " + ctx.updated.toLocaleTimeString() : "";
   if (setup) {
@@ -380,7 +443,7 @@ function render(ctx) {
   const list = applications(ctx);
   ctx.shell.querySelector("#app-count").textContent = list.length;
   ctx.server.replaceChildren(icon("server", 17), el("strong", "", status.hostname), status.address ? el("span", "", status.address) : "");
-  const add = btn("Add application", "plus", () => addApplication(ctx), "primary");
+  const add = btn("Add application", "plus", () => addApplication(ctx), "primary", {disabled: shuttingDown});
   const faults = recordedFaults(status);
   const problems = faults.length > 0 && div("faults",
     div("between", div("inline", icon("triangle-alert"), el("strong", "", "Recorded faults")),
@@ -388,13 +451,13 @@ function render(ctx) {
     faultDetails(faults, list));
   const issues = faults.length > 0 || list.some(a => a.needsAttention) ||
     Object.values(status.actions).some(unit => status.units[unit]?.ActiveState === "failed");
-  const allHealthy = status.report && !ctx.error && list.every(a => a.tone === "good");
+  const allHealthy = status.report && !ctx.error && !shuttingDown && list.every(a => a.tone === "good");
   const indicator = issues ? el("a", {href: "#diagnostics"}, badge("Needs attention", "bad")) :
     allHealthy ? badge("All systems operational", "good") : null;
   const top = div("page-title", div("inline wrap", heading, page === "overview" && indicator),
     ["overview", "applications"].includes(page) && add);
-  const notices = [ctx.error && alert(ctx.error), maintenanceNotice(status),
-    status.message && !status.maintenance_blocked && alert(status.message, "info"),
+  const notices = [poweroffNotice(ctx, list), ctx.error && !shuttingDown && alert(ctx.error), maintenanceNotice(status),
+    status.message && alert(status.message, "info"),
     ["overview", "applications"].includes(page) && problems].filter(Boolean);
   if (page === "diagnostics" && ctx.updateDiagnostic) {
     main.querySelector(".notices").replaceChildren(...notices);
@@ -442,6 +505,10 @@ async function refresh(ctx, manual = false) {
   if (manual) ctx.checked.textContent = "Refreshing…";
   try {
     ctx.status = await api("status");
+    if (!ctx.poweroffPolling && !ctx.poweroffTimer && !ctx.poweroffRequest) {
+      ctx.poweroff = ctx.status.poweroff;
+      if (poweroffActive(ctx.poweroff?.phase)) pollPoweroff(ctx);
+    }
     ctx.updated = new Date();
     ctx.error = null;
   } catch (error) {
@@ -450,7 +517,7 @@ async function refresh(ctx, manual = false) {
     ctx.loading = false;
     if (ctx.active()) {
       ctx.render();
-      const working = ctx.status && (!ctx.status.report || Object.values(ctx.status.units).some(busy) ||
+      const working = ctx.status && (!ctx.status.report || poweroffActive(ctx.poweroff?.phase) || Object.values(ctx.status.units).some(busy) ||
         Object.values(ctx.status.actions).some(unit => maintenanceRunning(ctx.status.units[unit])));
       const delay = ctx.refreshAgain ? 100 : working ? 4000 : 30000;
       ctx.refreshAgain = false;
@@ -480,9 +547,10 @@ function dashboard(session) {
   ctx.server = div("server inline", session.setup ? brand() : "Home Stack");
   ctx.checked = el("span", "checked");
   ctx.refreshButton = tool("Refresh status", "refresh-cw", () => refresh(ctx, true));
+  if (!session.setup) ctx.poweroffButton = tool("Power off", "power", () => requestPoweroff(ctx), {disabled: true});
   const menu = tool("Open menu", "menu", () => ctx.shell.classList.add("menu-open"), {class: "mobile icon-btn"});
   const header = el("header", "topbar", div("inline", !session.setup && menu, ctx.server),
-    div("inline", ctx.checked, ctx.refreshButton));
+    div("inline", ctx.checked, ctx.refreshButton, ctx.poweroffButton));
   ctx.shell = div(session.setup ? "setup" : "shell", !session.setup && navigation(ctx),
     !session.setup && el("button", {class: "scrim", "aria-label": "Dismiss menu", onclick: () => ctx.shell.classList.remove("menu-open")}),
     div("workspace", header, ctx.main));

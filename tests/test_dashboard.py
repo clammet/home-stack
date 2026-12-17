@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 from home_stack.config import load
 from home_stack.provision import render
+from runtime import dashboard_ops
 from runtime.dashboard_ops import app_links, dispatch, status_report
 
 
@@ -139,6 +140,33 @@ class DashboardOperationTests(unittest.TestCase):
         result = subprocess.CompletedProcess(["controller", "status"], 1, stdout=json.dumps(report))
         self.assertEqual(status_report(result), (report, None))
 
+    def test_status_timeout_keeps_completed_readings(self):
+        snapshot = {"apps": {"fast": {"healthy": None}, "slow": {"healthy": None}}, "storage": {}, "mounted": {}}
+        output = "\n".join((json.dumps(snapshot), json.dumps(["apps", "fast", {"healthy": True}]),
+                            json.dumps(["mounted", "usb", True]), '["apps","slow",'))
+        timeout = subprocess.TimeoutExpired("controller", 15, output=output.encode())
+        with patch.object(dashboard_ops, "run", side_effect=timeout):
+            report, _ = dashboard_ops.controller_readings()
+        self.assertTrue(report["apps"]["fast"]["healthy"])
+        self.assertIsNone(report["apps"]["slow"]["healthy"])
+        self.assertTrue(report["mounted"]["usb"])
+
+    def test_poweroff_queues_only_one_job_and_waits_for_its_status(self):
+        unit = dashboard_ops.POWEROFF_UNIT
+        idle = {"LoadState": "loaded", "ActiveState": "inactive", "Job": "0"}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(dashboard_ops, "POWEROFF_STATE", Path(tmp) / "shutdown.json"), \
+                patch.object(dashboard_ops, "units_status", return_value={unit: idle}) as states, \
+                patch.object(dashboard_ops, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+            states.return_value[dashboard_ops.runtime_update.UNIT] = {**idle, "ActiveState": "activating"}
+            self.assertEqual(dispatch("poweroff:start", {}, False)[0], 409)
+            run.assert_not_called()
+            del states.return_value[dashboard_ops.runtime_update.UNIT]
+            self.assertEqual(dispatch("poweroff:start", {}, False)[0], 202)
+            run.assert_called_once_with("systemctl", "--no-ask-password", "--no-block", "start", "--", unit)
+            states.return_value[unit] = {**idle, "ActiveState": "activating"}
+            self.assertEqual(dispatch("poweroff:start", {}, False)[0], 409)
+            self.assertEqual(dispatch("poweroff:status", {}, False)[1]["phase"], "queued")
+
     @patch("runtime.dashboard_ops.run")
     def test_actions_only_queue_the_configured_systemd_services(self, run):
         run.return_value = subprocess.CompletedProcess([], 0)
@@ -200,6 +228,43 @@ class DashboardOperationTests(unittest.TestCase):
 
 @unittest.skipUnless(find_spec("fido2"), "requires the dashboard's FIDO2 dependency")
 class DashboardPasskeyTests(unittest.TestCase):
+    def test_poweroff_requires_an_owner_session_same_origin_and_confirmation(self):
+        from runtime.dashboard import DashboardServer, Handler
+
+        origin = "http://localhost:8765"
+        settings = {"origin": origin, "port": 0, "auth": None}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = Path(__file__).resolve().parents[1] / "runtime/dashboard_ui"
+            with DashboardServer(settings, root, root / "ops.sock", assets) as dashboard, \
+                    patch.object(Handler, "operation", autospec=True) as operation:
+                operation.side_effect = lambda handler, _: handler.send_json(202, {})
+                thread = Thread(target=dashboard.serve_forever)
+                thread.start()
+                connection = HTTPConnection("127.0.0.1", dashboard.server_port, timeout=3)
+                try:
+                    dashboard.auth.sessions["owner"] = (time.monotonic() + 60, None)
+
+                    def request(body, *, authorized=True, request_origin=origin):
+                        headers = {"Host": "localhost:8765", "Origin": request_origin, "Content-Type": "application/json"}
+                        if authorized:
+                            headers["Cookie"] = f"{dashboard.auth.cookie}=owner"
+                        connection.request("POST", "/api/poweroff", json.dumps(body), headers)
+                        response = connection.getresponse()
+                        response.read()
+                        return response.status
+
+                    self.assertEqual(request({"confirm": True}, authorized=False), 401)
+                    self.assertEqual(request({"confirm": True}, request_origin="https://elsewhere.example"), 403)
+                    self.assertEqual(request({"confirm": 1}), 400)
+                    operation.assert_not_called()
+                    self.assertEqual(request({"confirm": True}), 202)
+                    self.assertEqual(operation.call_args.args[1], "poweroff:start")
+                finally:
+                    connection.close()
+                    dashboard.shutdown()
+                    thread.join()
+
     def test_fleet_http_requires_active_owner_session_and_same_origin_edits(self):
         from runtime.dashboard import DashboardServer
 

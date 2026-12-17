@@ -47,6 +47,8 @@ class RuntimeBundleTests(unittest.TestCase):
             self.assertTrue((root / "etc/home-stack/runtime_update.py").is_file())
             self.assertEqual((root / "etc/systemd/system" / runtime_bundle.UPDATE_UNIT).read_text(),
                              runtime_bundle.UPDATE_SERVICE)
+            self.assertEqual((root / "etc/systemd/system" / runtime_bundle.POWEROFF_UNIT).read_text(),
+                             runtime_bundle.POWEROFF_SERVICE)
             self.assertEqual((root / "etc/home-stack/jellyfin/ffmpeg").stat().st_mode & 0o777, 0o755)
             service = (root / "etc/systemd/system/home-stack-update@.service").read_text()
             self.assertIn("Requires=home-stack-gateway-firewall.service", service)

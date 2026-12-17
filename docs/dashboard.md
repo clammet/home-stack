@@ -2,7 +2,7 @@
 
 MicroOS runs the dashboard directly as the `home-stack-dashboard.service` systemd unit under its own unprivileged service account. A separate socket-activated service runs the allowed appliance commands on the host. Passkey registration persists under the dashboard's systemd state directory.
 
-**Overview** shows application health, CPU and memory use, uptime, disk capacity, recorded faults, and recent controller jobs. The dashboard follows your system's light or dark appearance. While the tab is visible, status refreshes 30 seconds after the last check, or after 4 seconds while a job is in progress or the health report is unavailable. Status refreshes immediately when you return to the tab or select **Refresh status**. A controller job can temporarily make health readings unavailable.
+**Overview** shows application health, CPU and memory use, uptime, disk capacity, recorded faults, and recent controller jobs. The dashboard follows your system's light or dark appearance. While the tab is visible, status refreshes 30 seconds after the last check, or after 4 seconds while a job is in progress or the health report is unavailable. Status refreshes immediately when you return to the tab or select **Refresh status**. During maintenance, available readings continue to refresh. An application whose probe has yet to finish shows **Unknown**.
 
 **Applications** lets you search by name or image and filter by status. Select an application name for its controls, latest update result, Home Assistant setup progress where applicable, and active, pending and previous generations. The arrow next to a healthy web app opens its gateway hostname or its permitted LAN endpoint. The PXE Fleet link uses the existing Home Stack passkey session. See [Fleet dashboard access](pxe-fleet.md#client-dashboard-access).
 
@@ -52,6 +52,8 @@ Edits update the appliance's private runtime configuration. They do not rewrite 
 Use the row shortcuts or select the application name for **Start**, **Stop**, and **Restart**. Home Stack applies container actions to the whole application, including database and worker containers in multi-container deployments. A stopped app stays stopped during scheduled maintenance and starts again when you choose **Start** or **Restart**, or when Home Stack reboots.
 
 For PXE Fleet, **Restart** restarts `pxe-fleet.service` so it can load the saved Fleet configuration. It also briefly interrupts the client dashboard.
+
+To turn off the appliance, select **Power off** in the dashboard header and confirm. The dashboard shows each application's progress while Home Stack stops its containers and PXE Fleet. If a stop fails, the appliance stays on and the dashboard links to the shutdown journal. Applications that have stopped can be started from the dashboard or by rebooting.
 
 ## Check for application updates
 

@@ -24,6 +24,16 @@ MAX_BUNDLE = 2 * 1024 * 1024
 TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", re.ASCII)
 INSTALLER = "runtime/runtime_bundle.py"
 UPDATE_UNIT = "home-stack-runtime-install.service"
+POWEROFF_UNIT = "home-stack-poweroff.service"
+POWEROFF_SERVICE = """[Unit]
+Description=Stop Home Stack applications and power off
+
+[Service]
+Type=oneshot
+ExecStart=python3 -B %E/home-stack/controller.py poweroff
+TimeoutStartSec=infinity
+UMask=0077
+"""
 BLUETOOTH_DROP_IN = Path("etc/systemd/system/home-stack.service.d/80-bluetooth.conf")
 BLUETOOTH_UNIT = "units/" + BLUETOOTH_DROP_IN.name
 # Home Assistant checks the adapter during startup, so start BlueZ before the container.
@@ -124,6 +134,7 @@ def make_bundle(tag, output):
              for name in {*CORE, *DASHBOARD, *PROXY, *JELLYFIN, "runtime_update.py"}}
     files[INSTALLER] = Path(__file__).read_bytes()
     files[f"units/{UPDATE_UNIT}"] = UPDATE_SERVICE.encode()
+    files[f"units/{POWEROFF_UNIT}"] = POWEROFF_SERVICE.encode()
     files[BLUETOOTH_UNIT] = BLUETOOTH_ORDERING.encode()
     files[f"units/{FLEET_UPDATE_UNIT}"] = FLEET_UPDATE_SERVICE.encode()
     for variant in ("default", "gateway"):
@@ -174,9 +185,10 @@ def read_bundle(bundle, tag, digest):
                    ("ui.js", "apps.js", "access.js", "lucide.svg", "inter.woff2", "licenses.txt"))}
     bluetooth = updatable | {BLUETOOTH_UNIT}
     latest = bluetooth | {f"runtime/{FLEET_MODULE}", f"units/{FLEET_UPDATE_UNIT}"}
-    manifests = (latest, bluetooth, updatable, updatable - additions, current - additions, expected - additions)
+    with_poweroff = latest | {f"units/{POWEROFF_UNIT}"}
+    manifests = (with_poweroff, latest, bluetooth, updatable, updatable - additions, current - additions, expected - additions)
     files = archive_files(bundle, digest)
-    for name in files.keys() - latest:
+    for name in files.keys() - with_poweroff:
         raise ValueError(f"Unexpected runtime archive entry {name!r}")
     if files.keys() not in manifests or json.loads(files["release.json"]) != {"format": 1, "tag": tag}:
         raise ValueError("Runtime archive is incomplete or has an unsupported release manifest")
@@ -274,6 +286,8 @@ def install_bundle(bundle, tag, digest, root):
             replace_file(root / "etc/systemd/system" / FLEET_UPDATE_UNIT, files[fleet_unit], 0o644)
     if settings is not None and INSTALLER in files:
         replace_file(root / "etc/systemd/system" / UPDATE_UNIT, files[f"units/{UPDATE_UNIT}"], 0o644)
+    if settings is not None and f"units/{POWEROFF_UNIT}" in files:
+        replace_file(root / "etc/systemd/system" / POWEROFF_UNIT, files[f"units/{POWEROFF_UNIT}"], 0o644)
     modules = "import controller, ha_setup"
     if fleet_unit in files:
         modules += ", fleet_update"

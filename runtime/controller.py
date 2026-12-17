@@ -2,6 +2,7 @@
 """Crash-recoverable multi-container updates. Uses only the Python standard library."""
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import fcntl
 import hashlib
 import http.client
@@ -40,6 +41,9 @@ ROOT = Path("/var/lib/home-stack")
 CONFIG = Path("/etc/home-stack/config.json")
 STOPPED_APPS = Path("/run/home-stack-stopped")
 MAINTENANCE_LOCK = Path(os.sep, "run", "home-stack.lock")
+POWEROFF_UNIT = "home-stack-poweroff.service"
+POWEROFF_STATE = MAINTENANCE_LOCK.with_name("home-stack-poweroff.json")
+POWEROFF_ACTIVE = ("queued", "stopping", "powering-off")
 APP_CONTROL_ACTIONS = ("start", "stop", "restart")
 CANARY = "home-stack-health.test"
 CANARY_IP = "192.0.2.1"
@@ -168,12 +172,14 @@ class LocalRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class App:
-    def __init__(self, config, app, root=ROOT, storage=None):
+    def __init__(self, config, app, root=ROOT, storage=None, *, read_only=False):
         self.config, self.app = config, app
         self.storage = storage if storage is not None else Storage(config.get("storage", {}), command)
         self.name = "home-stack-" + app["name"]
         self.root = root / app["name"]
-        self.root.mkdir(parents=True, exist_ok=True)
+        self.read_only = read_only
+        if not read_only:
+            self.root.mkdir(parents=True, exist_ok=True)
         self.path = self.root / "state.json"
         self.state = json.loads(self.path.read_text()) if self.path.exists() else {
             "active": None, "previous": None, "pending": None, "failed": {}, "images": []}
@@ -275,10 +281,13 @@ class App:
         return bool(info and info["State"]["Running"] and info["Image"] == generation["image"]
                     and mounts_match(info, mounts))
 
+    def container_names(self):
+        return (self.name,)
+
     def stop(self):
-        info = self.inspect()
-        if info and info["State"]["Running"]:
-            command("podman", "stop", "--time", "60", self.name, timeout=90)
+        # Stop writers before their dependencies. Ignore only absent containers.
+        for name in self.container_names():
+            command("podman", "stop", "--ignore", "--time", "60", name, timeout=90)
 
     def remove(self):
         command("podman", "rm", "--force", "--ignore", self.name, timeout=90)
@@ -747,7 +756,7 @@ class JellyfinApp(App):
 
     def transmission_downloads(self):
         if source := self.transmission_source():
-            transmission = TransmissionApp(self.config, source, self.root.parent, self.storage)
+            transmission = TransmissionApp(self.config, source, self.root.parent, self.storage, read_only=self.read_only)
             if not (active := transmission.state["active"]):
                 raise StorageUnavailable("Jellyfin is waiting for Transmission's first download generation")
             downloads = child_path(transmission.bulk_data(active), "complete")
@@ -823,13 +832,8 @@ class GroupApp(App):
     def resolve_images(self, references):
         return {component: self.image(reference) for component, reference in references.items()}
 
-    def stop(self):
-        # Quiesce application writers before checkpointing their dependencies.
-        for component in self.components:
-            name = self.component_name(component)
-            info = self.inspect(name)
-            if info and info["State"]["Running"]:
-                command("podman", "stop", "--time", "60", name, timeout=90)
+    def container_names(self):
+        return tuple(self.component_name(component) for component in self.components)
 
     def remove(self):
         for component in self.components:
@@ -1285,17 +1289,150 @@ def update_gateway_dns(config, root):
                 staged.unlink(missing_ok=True)
 
 
-def operate(config, action, root=ROOT, *, app_name=None, stopped_dir=STOPPED_APPS):
-    enabled = [a for a in config["apps"] if a["enabled"]]
-    if app_name is not None:
-        enabled = [a for a in enabled if a["name"] == app_name]
-        if not enabled:
-            print(f"No enabled application named {app_name!r}", file=sys.stderr)
-            return 1
-    storage = Storage(config.get("storage", {}), command)
+def app_instance(config, app, root, storage, *, read_only=False):
     presets = {"immich": ImmichApp, "opencloud": OpenCloudApp, "openwisp": OpenWispApp,
                "transmission": TransmissionApp, "jellyfin": JellyfinApp}
-    apps = [presets.get(a["kind"], App)(config, a, root, storage) for a in enabled]
+    return presets.get(app["kind"], App)(config, app, root, storage, read_only=read_only)
+
+
+def report_status(config, root, stopped_dir, *, stream=False):
+    # State and configuration files are atomically replaced by maintenance.
+    # Probe each app and pool independently while those jobs are running.
+    storage = Storage(config.get("storage", {}), command)
+    try:
+        state = Status(config, root).state
+    except (OSError, ValueError):
+        state = {"faults": {"controller:status": "Could not read recorded controller status"}}
+    report = {"faults": state["faults"], "activity": state.get("activity", []),
+              "maintenance": state.get("maintenance", {}), "fleet_last_update": state.get("updates", {}).get("pxe-fleet.service"),
+              "storage": {}, "mounted": {}, "apps": {}}
+    shutdown = read_poweroff()
+    apps = {}
+    for spec in config["apps"]:
+        if not spec["enabled"]:
+            continue
+        name = spec["name"]
+        stopped = (stopped_dir / name).exists()
+        entry = report["apps"][name] = {"healthy": False if stopped else None, "stopped": stopped,
+                                        "last_update": state.get("updates", {}).get(name)}
+        try:
+            app = app_instance(config, spec, root, storage, read_only=True)
+            entry.update({key: app.state[key] for key in ("active", "pending", "previous")},
+                         settings_pending=app.settings_pending(), setup=app.setup_status())
+            if not stopped and not (shutdown["phase"] == "stopping" and shutdown["apps"].get(name) == "stopping"):
+                apps[name] = app
+        except (OSError, ValueError, KeyError):
+            report["faults"][name + ":status"] = "Could not read application state"
+
+    def probe(app):
+        try:
+            app.check_storage()
+            return {"healthy": app.healthy()}
+        except StorageUnavailable as error:
+            return {"healthy": False, "storage_error": str(error)}
+        except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError):
+            return {"healthy": None}
+
+    def mounted(pool):
+        try:
+            storage.path(pool)
+            return True
+        except StorageUnavailable:
+            return False
+
+    def pool_status(pool):
+        try:
+            storage.prepare(pool, start=False)
+        except StorageUnavailable as error:
+            return str(error)
+        return "mounted"
+
+    def publish(section, key, value):
+        report[section][key] = value
+        if stream:
+            print(json.dumps([section, key, value]), flush=True)
+
+    if stream:
+        print(json.dumps(report), flush=True)
+    with ThreadPoolExecutor(max_workers=8) as workers:
+        tasks = {workers.submit(mounted, pool): ("mounted", pool) for pool in storage.identities}
+        tasks.update({workers.submit(pool_status, pool): ("storage", pool) for pool in storage.identities})
+        tasks.update({workers.submit(probe, app): ("apps", name) for name, app in apps.items()})
+        for task in as_completed(tasks):
+            section, key = tasks[task]
+            value = task.result()
+            publish(section, key, {**report[section][key], **value} if section == "apps" else value)
+    if not stream:
+        print(json.dumps(report, indent=2))
+    return int(bool(report["faults"] or any(state != "mounted" for state in report["storage"].values())
+                    or any(app.get("storage_error") for app in report["apps"].values())))
+
+
+def read_poweroff(path=None):
+    try:
+        return json.loads((path or POWEROFF_STATE).read_text())
+    except FileNotFoundError:
+        return {"phase": "idle", "apps": {}}
+
+
+def poweroff(config, root=ROOT, *, state_path=None, stopped_dir=STOPPED_APPS):
+    if __package__:
+        from .fleet_update import UNIT as fleet_unit
+    else:
+        from fleet_update import UNIT as fleet_unit
+
+    storage = Storage(config.get("storage", {}), command)
+    # Keep name resolution and MQTT available until their consumers are stopped.
+    priority = {"jellyfin": 0, "mosquitto": 3, "pihole": 4}
+    def stop_app(app):
+        app_instance(config, app, root, storage, read_only=True).stop()
+
+    steps = [(priority.get(app["kind"], 1), app["name"], lambda app=app: stop_app(app))
+             for app in config["apps"] if app["enabled"]]
+    if "fleet_ports" in config:
+        steps.append((2, fleet_unit, lambda: command("systemctl", "--no-ask-password", "stop", "--", fleet_unit, timeout=90)))
+    steps.sort(key=lambda step: step[0])
+    progress = {"phase": "stopping", "apps": dict.fromkeys((name for _, name, _ in steps), "pending")}
+    path = state_path or POWEROFF_STATE
+    atomic_json(path, progress)
+    stopped_dir.mkdir(mode=0o700, exist_ok=True)
+    for _, name, stop in steps:
+        progress["apps"][name] = "stopping"
+        atomic_json(path, progress)
+        try:
+            stop()
+            if name != fleet_unit:
+                (stopped_dir / name).touch()
+            progress["apps"][name] = "stopped"
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            progress["apps"][name] = "failed"
+            print(f"Could not stop {name}: {error}", file=sys.stderr)
+        atomic_json(path, progress)
+    if "failed" in progress["apps"].values():
+        progress.update(phase="failed", error="An application could not be stopped. The appliance is still on.")
+    else:
+        progress["phase"] = "powering-off"
+        atomic_json(path, progress)
+        time.sleep(3)  # Give the dashboard a chance to read the final state.
+        try:
+            command("systemctl", "--no-ask-password", "poweroff", timeout=10)
+            return 0
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"Could not power off: {error}", file=sys.stderr)
+            progress.update(phase="failed", error="Could not power off the appliance. Check the shutdown journal.")
+    atomic_json(path, progress)
+    return 1
+
+
+def operate(config, action, root=ROOT, *, app_name=None, stopped_dir=STOPPED_APPS):
+    if action == "status":
+        return report_status(config, root, stopped_dir)
+    storage = Storage(config.get("storage", {}), command)
+    apps = [app_instance(config, app, root, storage) for app in config["apps"]
+            if app["enabled"] and (app_name is None or app["name"] == app_name)]
+    if app_name is not None and not apps:
+        print(f"No enabled application named {app_name!r}", file=sys.stderr)
+        return 1
     # Refresh the consumer after the producer has committed its active generation.
     apps.sort(key=lambda app: isinstance(app, JellyfinApp) and bool(app.app["settings"].get("transmission")),
               reverse=action == "stop")
@@ -1342,7 +1479,7 @@ def operate(config, action, root=ROOT, *, app_name=None, stopped_dir=STOPPED_APP
             else:
                 status.record("storage:" + pool)
     unavailable = {}
-    if action in ("check", "status", "os-update"):
+    if action in ("check", "os-update"):
         for app in active_apps:
             try:
                 app.check_storage()
@@ -1366,22 +1503,6 @@ def operate(config, action, root=ROOT, *, app_name=None, stopped_dir=STOPPED_APP
                   ", ".join(f"{app.app['name']} ({problem})" for app, problem in unhealthy.items()),
                   file=sys.stderr)
         return int(bool(unhealthy))
-    if action == "status":
-        report = {"faults": status.state["faults"], "activity": status.state.get("activity", []),
-                  "maintenance": status.state.get("maintenance", {}),
-                  "fleet_last_update": status.state.get("updates", {}).get("pxe-fleet.service"),
-                  "storage": {pool: storage.errors.get(pool, "mounted") for pool in storage.identities}, "apps": {}}
-        for app in apps:
-            report["apps"][app.app["name"]] = {
-                "healthy": app not in stopped and app not in unavailable and app.healthy(),
-                "stopped": app in stopped,
-                "active": app.state["active"], "pending": app.state["pending"],
-                "previous": app.state["previous"], "settings_pending": app.settings_pending(),
-                "setup": app.setup_status(),
-                "last_update": status.state.get("updates", {}).get(app.app["name"]),
-            }
-        print(json.dumps(report, indent=2))
-        return int(bool(status.state["faults"] or storage.errors or unavailable))
     if action == "os-update":
         if any(a not in unavailable and (not a.state["active"] or not a.healthy()) for a in active_apps):
             record_failure("os", "OS update deferred: applications are unhealthy or not initialized")
@@ -1451,24 +1572,26 @@ def operate(config, action, root=ROOT, *, app_name=None, stopped_dir=STOPPED_APP
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("reconcile", "update", "check", "status", "os-update", *APP_CONTROL_ACTIONS))
+    parser.add_argument("action", choices=("reconcile", "update", "check", "status", "os-update", "poweroff", *APP_CONTROL_ACTIONS))
     parser.add_argument("--app", help="Target one enabled application for a lifecycle action or manual update")
-    parser.add_argument("--no-wait", action="store_true", help="Return immediately if maintenance holds the status lock")
+    parser.add_argument("--no-wait", action="store_true", help=argparse.SUPPRESS)  # Compatibility with older dashboard releases.
+    parser.add_argument("--stream", action="store_true", help="Emit status as individual readings are ready")
     args = parser.parse_args()
     if args.app is not None and args.action not in ("update", *APP_CONTROL_ACTIONS):
         parser.error("--app is only available for update, start, stop, and restart")
     if args.app is None and args.action in ("start", "restart"):
         parser.error("start and restart require --app")
-    if args.no_wait and args.action != "status":
-        parser.error("--no-wait is only available for status")
+    if (args.no_wait or args.stream) and args.action != "status":
+        parser.error("--no-wait and --stream are only available for status")
     os.umask(0o077)
+    if args.action == "status":
+        raise SystemExit(report_status(json.loads(CONFIG.read_text()), ROOT, STOPPED_APPS, stream=args.stream))
     # OS and container maintenance share this lock, including health-checker.
     with MAINTENANCE_LOCK.open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if args.no_wait else 0))
-        except BlockingIOError:
-            raise SystemExit(os.EX_TEMPFAIL) from None
+        fcntl.flock(lock, fcntl.LOCK_EX)
         config = json.loads(CONFIG.read_text())
+        if args.action == "poweroff":
+            raise SystemExit(poweroff(config))
         result = operate(config, args.action, app_name=args.app)
         if args.action == "update" and args.app is None and config.get("fleet_auto_update") is True:
             if __package__:

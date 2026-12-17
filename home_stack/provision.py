@@ -211,6 +211,7 @@ def dashboard_seed(settings, fleet, payload, units):
     write(payload, "runtime_update.py", RUNTIME.with_name("runtime_update.py").read_text())
     write(payload, "runtime_bundle.py", Path(runtime_bundle.__file__).read_text())
     write(units, runtime_bundle.UPDATE_UNIT, runtime_bundle.UPDATE_SERVICE, 0o644)
+    write(units, runtime_bundle.POWEROFF_UNIT, runtime_bundle.POWEROFF_SERVICE, 0o644)
     config = dict(settings, fleet=fleet is not None, fleet_dashboard=bool(fleet and fleet["dashboard"]))
     tls = config["tls"]
     config["tls"] = tls is not None

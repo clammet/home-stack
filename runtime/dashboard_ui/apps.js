@@ -51,14 +51,18 @@ export function applications(ctx) {
     const report = s.report?.apps[name];
     const unit = s.units[fleet];
     const update = s.app_updates[name];
-    const stopped = isFleet ? unit?.ActiveState === "inactive" : report?.stopped;
-    const healthy = isFleet ? unit?.ActiveState === "active" : report?.healthy;
+    const shutdown = ctx.poweroff?.phase !== "failed" && ctx.poweroff?.apps[name];
+    const stopped = shutdown === "stopped" || (isFleet ? unit?.ActiveState === "inactive" : report?.stopped);
+    const healthy = stopped ? false : isFleet ? unit && unit.ActiveState === "active" : report?.healthy;
     const failed = Object.values(controls).some(id => s.units[id]?.ActiveState === "failed");
     const pending = ctx.requests.get(name) || (busy(s.units[update]) ? "update" :
       Object.keys(controls).find(key => busy(s.units[controls[key]])));
-    const [state, tone] = pending ? [pending === "update" ? "Updating" : "Working", "info"] :
+    const stopping = ctx.poweroff?.phase === "stopping" && shutdown === "stopping";
+    const [state, tone] = stopping ? ["Stopping", "info"] :
+      pending ? [pending === "update" ? "Updating" : "Working", "info"] :
       failed ? ["Action failed", "bad"] : stopped ? ["Stopped", ""] :
-      healthy ? ["Healthy", "good"] : report ? [report.active ? "Unhealthy" : "Undeployed", "bad"] : ["Unknown", ""];
+      healthy ? ["Healthy", "good"] : healthy === false && report ?
+        [report.active ? "Unhealthy" : "Undeployed", "bad"] : ["Unknown", ""];
     const href = isFleet ? (session.fleet_dashboard && healthy ? "/fleet/" : null) :
       Object.hasOwn(s.app_links, name) ? s.app_links[name] : null;
     const last = isFleet ? s.report?.fleet_last_update : report?.last_update;
@@ -106,7 +110,8 @@ function controls(ctx, app, full = false, close) {
   const actions = full ? ["start", "stop", "restart", "update"] : ["update", "restart", lifecycle];
   const group = div("controls", actions.map(action => {
     const available = ctx.status.units[app.units[action]]?.LoadState === "loaded";
-    const reason = action === "update" && app.isFleet && !app.units.update ? "Fleet uses a local image" :
+    const reason = ["queued", "stopping", "powering-off"].includes(ctx.poweroff?.phase) ? "The appliance is powering off" :
+      action === "update" && app.isFleet && !app.units.update ? "Fleet uses a local image" :
       !available ? "Service unavailable" : app.pending ? "An action is running" :
       action === "update" && (app.stopped || (app.isFleet && !app.healthy)) ? "Start the application first" :
       action === "start" && app.healthy ? "Already running" : action === "stop" && app.stopped && !app.failed ? "Already stopped" : "";

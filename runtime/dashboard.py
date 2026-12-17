@@ -299,6 +299,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, auth.settings, [("Content-Disposition", 'attachment; filename="dashboard-auth.json"')])
         elif self.command == "GET" and path == "/api/status":
             self.operation("status")
+        elif path == "/api/poweroff":
+            if self.command == "GET":
+                self.operation("poweroff:status")
+            elif data.get("confirm") is True:
+                self.operation("poweroff:start")
+            else:
+                raise RequestError(400, "Confirm that you want to power off the appliance.")
         elif path == "/api/runtime-update":
             if self.command == "GET":
                 self.operation("runtime-update:status")

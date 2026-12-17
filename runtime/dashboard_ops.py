@@ -7,16 +7,19 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 if __package__:
     from . import dashboard_apps, runtime_update
-    from .controller import APP_CONTROL_ACTIONS, CONFIG, MAINTENANCE_LOCK, ROOT, STOPPED_APPS, atomic_json
+    from .controller import (APP_CONTROL_ACTIONS, CONFIG, MAINTENANCE_LOCK, POWEROFF_ACTIVE, POWEROFF_STATE,
+                             POWEROFF_UNIT, ROOT, STOPPED_APPS, atomic_json, read_poweroff)
     from .fleet_update import UNIT as FLEET_UNIT, UPDATE_UNIT as FLEET_UPDATE_UNIT, image_source as fleet_image_source
     from .storage import POOL_ROOT, StorageUnavailable, child_path
     from .web import appliance_ipv4, web_endpoints
 else:
     import dashboard_apps, runtime_update
-    from controller import APP_CONTROL_ACTIONS, CONFIG, MAINTENANCE_LOCK, ROOT, STOPPED_APPS, atomic_json
+    from controller import (APP_CONTROL_ACTIONS, CONFIG, MAINTENANCE_LOCK, POWEROFF_ACTIVE, POWEROFF_STATE,
+                            POWEROFF_UNIT, ROOT, STOPPED_APPS, atomic_json, read_poweroff)
     from fleet_update import UNIT as FLEET_UNIT, UPDATE_UNIT as FLEET_UPDATE_UNIT, image_source as fleet_image_source
     from storage import POOL_ROOT, StorageUnavailable, child_path
     from web import appliance_ipv4, web_endpoints
@@ -71,8 +74,8 @@ def resources(start, report):
     except (OSError, ValueError, KeyError, IndexError):
         pass
     disks = {"system": ROOT}
-    for name, state in (report or {}).get("storage", {}).items():
-        if state == "mounted":
+    for name, mounted in (report or {}).get("mounted", {}).items():
+        if mounted:
             disks[name] = POOL_ROOT / name
     for name, path in disks.items():
         try:
@@ -92,15 +95,11 @@ def fleet_image():
 
 def overview(config, actions, app_updates, app_controls, services):
     start = cpu_sample()
-    units = units_status(services)
-    maintenance_blocked = False
+    report, message = controller_readings()
     try:
-        result = run(sys.executable, str(CONFIG.with_name("controller.py")), "status", "--no-wait", timeout=30)
-    except subprocess.TimeoutExpired:
-        report, message = None, "The app health check timed out."
-    else:
-        report, message = status_report(result)
-        maintenance_blocked = report is None and result.returncode == os.EX_TEMPFAIL
+        units = units_status([*services, POWEROFF_UNIT])
+    except (OSError, subprocess.SubprocessError):
+        units = {}
     try:
         address = appliance_ipv4(config["network"])
     except OSError:
@@ -111,9 +110,12 @@ def overview(config, actions, app_updates, app_controls, services):
             from . import proxy
         else:
             import proxy
-        direct = proxy.direct_services(config)
+        try:
+            direct = proxy.direct_services(config)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
     return {"hostname": config["hostname"], "address": address, "report": report, "message": message,
-            "maintenance_blocked": maintenance_blocked,
+            "poweroff": poweroff_status(units.get(POWEROFF_UNIT, {})),
             "resources": resources(start, report), "pools": dashboard_apps.pools(config),
             "applications": {a["name"]: dashboard_apps.describe(a) for a in config["apps"] if a["enabled"]},
             "fleet_image": fleet_image() if FLEET_UNIT in app_controls else None,
@@ -170,13 +172,76 @@ def app_links(config, report, direct=()):
 
 
 def status_report(result):
+    lines = (result.stdout or b"").splitlines()
+    if lines:
+        try:
+            return json.loads(result.stdout), None
+        except ValueError:
+            pass
+        try:
+            report = json.loads(lines[0])
+            for line in lines[1:]:
+                try:
+                    section, key, value = json.loads(line)
+                except ValueError:
+                    break  # A timeout can interrupt the final line.
+                report[section][key] = value
+            return report, None
+        except (ValueError, KeyError, TypeError):
+            pass
+    return None, "The controller did not return a status report."
+
+
+def controller_readings():
     try:
-        report = json.loads(result.stdout)
-        return report, None
-    except ValueError:
-        message = ("Maintenance is running. Refresh to check app health when it finishes."
-                   if result.returncode == os.EX_TEMPFAIL else "The controller did not return a status report.")
-        return None, message
+        result = run(sys.executable, str(CONFIG.with_name("controller.py")), "status", "--stream", timeout=15)
+    except subprocess.TimeoutExpired as result:
+        report, _ = status_report(result)
+        return report, "Some live readings timed out."
+    except OSError:
+        return None, "Could not start the controller status check."
+    return status_report(result)
+
+
+def unit_busy(state):
+    return (state.get("Job", "0") not in ("", "0") or
+            state.get("ActiveState") in ("activating", "active", "deactivating", "reloading"))
+
+
+def poweroff_status(unit):
+    state = read_poweroff(POWEROFF_STATE)
+    awaiting_start = state["phase"] == "queued" and time.monotonic() - state.get("queued_at", 0) < 6
+    if (state["phase"] in ("queued", "stopping") and unit and not unit_busy(unit) and not awaiting_start) or (
+            state["phase"] == "powering-off" and unit.get("ActiveState") == "failed"):
+        state.update(phase="failed", error="The shutdown job stopped. Check the shutdown journal.",
+                     apps={name: "failed" if step == "stopping" else step for name, step in state["apps"].items()})
+    state.pop("queued_at", None)
+    return {**state, "available": unit.get("LoadState") == "loaded"}
+
+
+def poweroff_operation(request):
+    if request not in ("poweroff:status", "poweroff:start"):
+        return 404, {"error": "Unknown power-off operation."}
+    reboot_jobs = [runtime_update.UNIT, "home-stack-os-update.service", "home-stack-runtime-reboot.timer"]
+    units = units_status([POWEROFF_UNIT, *reboot_jobs] if request == "poweroff:start" else [POWEROFF_UNIT])
+    unit = units.get(POWEROFF_UNIT, {})
+    state = poweroff_status(unit)
+    if request == "poweroff:status":
+        return 200, state
+    if not state["available"]:
+        return 503, {"error": "The power-off service is unavailable."}
+    if unit_busy(unit) or state["phase"] in POWEROFF_ACTIVE:
+        return 409, {"error": "Power-off is already in progress."}
+    if any(unit_busy(units.get(job, {})) for job in reboot_jobs):
+        return 409, {"error": "An update is preparing to reboot the appliance."}
+    queued = {"phase": "queued", "apps": {}}
+    atomic_json(POWEROFF_STATE, {**queued, "queued_at": time.monotonic()})
+    result = run("systemctl", "--no-ask-password", "--no-block", "start", "--", POWEROFF_UNIT)
+    if result.returncode:
+        error = "Could not queue power-off. Check the shutdown journal."
+        atomic_json(POWEROFF_STATE, {**queued, "phase": "failed", "error": error})
+        return 503, {"error": error}
+    return 202, {**queued, "available": True}
 
 
 def diagnostic(name, units):
@@ -297,10 +362,17 @@ def save_application(data, settings):
 
 
 def dispatch(request, config, fleet, settings=None):
+    if request.startswith("poweroff:"):
+        return poweroff_operation(request)
     if request.startswith("app-save:") and settings:
         return save_application(json.loads(request.partition(":")[2]), settings)
     if request.startswith("runtime-update:"):
-        return runtime_release(request.removeprefix("runtime-update:"))
+        action = request.removeprefix("runtime-update:")
+        if action == "check" or action.startswith("install:"):
+            with open(runtime_update.STATE.with_suffix(".lock"), "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                return runtime_release(action)
+        return runtime_release(action)
     if request.startswith("proxy:") and settings and settings.get("proxy"):
         if __package__:
             from .proxy import operation
@@ -325,7 +397,7 @@ def dispatch(request, config, fleet, settings=None):
     kind, _, key = request.partition(":")
     if kind == "diagnostic":
         if key.startswith("job-"):
-            unit = actions.get(key.removeprefix("job-"))
+            unit = POWEROFF_UNIT if key == "job-poweroff" else actions.get(key.removeprefix("job-"))
             return diagnostic("journal", [unit]) if unit else (404, {"error": "Unknown maintenance job."})
         return diagnostic(key, [*services, "health-checker.service", runtime_update.UNIT])
     if kind == "app-journal" and key in app_controls:
@@ -370,14 +442,16 @@ def main():
     try:
         settings = json.loads(Path(sys.argv[1]).read_text())
         operation = request[:-1].decode("ascii")
-        if operation.startswith(("app-control:", "app-update:", "app-save:", "proxy:apply:")):
+        if operation.startswith(("action:", "app-control:", "app-update:", "app-save:", "proxy:apply:",
+                                 "runtime-update:install:")) or operation in ("poweroff:start", "proxy:test", "proxy:request"):
             with open("/run/home-stack-dashboard-apps.lock", "a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                status, body = dispatch(operation, json.loads(CONFIG.read_text()), settings["fleet"], settings)
-        elif operation.startswith(("runtime-update:check", "runtime-update:install:")):
-            with open(runtime_update.STATE.with_suffix(".lock"), "a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                status, body = dispatch(operation, json.loads(CONFIG.read_text()), settings["fleet"], settings)
+                phase = read_poweroff(POWEROFF_STATE)["phase"]
+                if (operation != "poweroff:start" and phase in POWEROFF_ACTIVE and
+                        poweroff_status(units_status([POWEROFF_UNIT]).get(POWEROFF_UNIT, {}))["phase"] in POWEROFF_ACTIVE):
+                    status, body = 409, {"error": "The appliance is powering off."}
+                else:
+                    status, body = dispatch(operation, json.loads(CONFIG.read_text()), settings["fleet"], settings)
         else:
             status, body = dispatch(operation, json.loads(CONFIG.read_text()), settings["fleet"], settings)
     except (OSError, ValueError, subprocess.SubprocessError):

@@ -1,4 +1,7 @@
 import copy
+from contextlib import redirect_stdout
+import fcntl
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -12,6 +15,79 @@ from unittest.mock import patch
 
 from home_stack.config import load
 from runtime import controller as runtime
+from runtime.dashboard_ops import status_report
+
+
+class ApplianceShutdownTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.state = self.root / "poweroff.json"
+        self.stopped = self.root / "stopped"
+        self.config = {"apps": [{"name": name, "kind": kind, "enabled": True}
+                                for name, kind in (("dns", "pihole"), ("mqtt", "mosquitto"), ("photos", "immich"),
+                                                   ("media", "jellyfin"), ("ha", "homeassistant"))], "fleet_ports": []}
+
+    def test_poweroff_stops_writers_before_their_dependencies_and_publishes_progress(self):
+        events = []
+
+        def command(*args, **kwargs):
+            events.append((args, runtime.read_poweroff(self.state)))
+
+        with patch.object(runtime, "command", side_effect=command), patch.object(runtime.time, "sleep"):
+            self.assertEqual(runtime.poweroff(self.config, self.root, state_path=self.state, stopped_dir=self.stopped), 0)
+        self.assertEqual([args[-1] for args, _ in events], [
+            "home-stack-media", "home-stack-photos", "home-stack-photos-machine-learning", "home-stack-photos-redis",
+            "home-stack-photos-database", "home-stack-ha", "pxe-fleet.service", "home-stack-mqtt", "home-stack-dns", "poweroff",
+        ])
+        self.assertEqual(events[1][1]["apps"]["photos"], "stopping")
+        self.assertEqual(events[1][1]["apps"]["media"], "stopped")
+        self.assertEqual(events[-1][1]["phase"], "powering-off")
+        self.assertEqual(set(events[-1][1]["apps"].values()), {"stopped"})
+        self.assertEqual({item.name for item in self.stopped.iterdir()}, {"media", "photos", "ha", "mqtt", "dns"})
+
+    def test_failed_stop_preserves_its_dependencies_and_keeps_the_appliance_on(self):
+        def command(*args, **kwargs):
+            if args[-1] == "home-stack-photos":
+                raise RuntimeError("Podman stop failed")
+
+        with patch.object(runtime, "command", side_effect=command) as commands:
+            self.assertEqual(runtime.poweroff(self.config, self.root, state_path=self.state, stopped_dir=self.stopped), 1)
+        targets = {call.args[-1] for call in commands.call_args_list}
+        self.assertNotIn("poweroff", targets)
+        self.assertNotIn("home-stack-photos-database", targets)
+        self.assertEqual(runtime.read_poweroff(self.state)["apps"]["photos"], "failed")
+        self.assertFalse((self.stopped / "photos").exists())
+        self.assertTrue((self.stopped / "ha").exists())
+
+    def test_status_reads_apps_and_durable_activity_while_maintenance_holds_the_lock(self):
+        config = {"apps": [self.config["apps"][0], self.config["apps"][-1]]}
+        config_path = self.root / "config.json"
+        config_path.write_text(json.dumps(config))
+        lock_path = self.root / "maintenance.lock"
+        runtime.Status(config, self.root).record_activity("ha", "update", "updated")
+        output = StringIO()
+
+        def health(app):
+            if app.app["name"] == "dns":
+                raise subprocess.TimeoutExpired("probe", 5)
+            return True
+
+        with lock_path.open("a") as lock, redirect_stdout(output), patch.object(runtime.App, "healthy", health), \
+                patch.multiple(runtime, ROOT=self.root, CONFIG=config_path, MAINTENANCE_LOCK=lock_path,
+                               POWEROFF_STATE=self.state, STOPPED_APPS=self.stopped), \
+                patch.object(runtime.sys, "argv", ["controller", "status", "--stream"]):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with patch.object(runtime.fcntl, "flock", side_effect=BlockingIOError), self.assertRaises(SystemExit) as exit_code:
+                runtime.main()
+            self.assertEqual(exit_code.exception.code, 0)
+        result = subprocess.CompletedProcess([], 0, stdout=output.getvalue())
+        report, _ = status_report(result)
+        self.assertIsNone(report["apps"]["dns"]["healthy"])
+        self.assertTrue(report["apps"]["ha"]["healthy"])
+        self.assertEqual(report["activity"][0]["name"], "ha")
+        self.assertFalse((self.root / "ha").exists())
 
 
 class PowerLoss(BaseException):
