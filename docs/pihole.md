@@ -29,3 +29,15 @@ Keep DHCP on the router and advertise Pi-hole as the DNS server for clients. Con
 If Pi-hole uses DNSSEC and the router returns unsigned local answers for a public DNS suffix, set `unsigned_local_zone` to `true` in that object. Pi-hole treats only the configured DHCP zone as unsigned and continues validating other domains. [dnsmasq trust anchors](https://thekelleys.org.uk/dnsmasq/docs/dnsmasq-man.html)
 
 Home Stack disables Pi-hole query logging and keeps its query database in memory. Gravity and blocklists persist on NVMe. For ongoing checks from a Mac, see the [DNS monitor](macos-monitor.md).
+
+## Use short LAN names in apps
+
+When Pi-hole has conditional forwarding, configured local records, or gateway records, the controller points the other managed apps at Pi-hole. With the forwarding example above, an app can use `workstation` for a DHCP client registered as `workstation.home.example.net`. The search list uses the DHCP domain followed by the top-level `domain` if different. Immich and OpenWISP search their private Podman network first so service names such as `redis` stay local.
+
+The host and Pi-hole keep their independent DNS settings. Apps rely on Pi-hole for both LAN and public DNS while this feature is active. Reserve a stable address for the Pi. The controller recreates affected containers on the next reconciliation if the address or search list changes.
+
+To check the lookup from Jellyfin, substitute your app name and a registered LAN hostname.
+
+```sh
+podman exec home-stack-jellyfin getent ahostsv4 workstation
+```

@@ -246,6 +246,38 @@ class App:
     def restart_policy(self):
         return "on-failure" if self.storage_pools() else "always"
 
+    def container_dns(self):
+        # Keep the host and Pi-hole independent of the service on port 53.
+        if self.app["kind"] == "pihole":
+            return [], []
+        pihole = next((app["settings"] for app in self.config.get("apps", [])
+                       if app["enabled"] and app["kind"] == "pihole"), None)
+        if not pihole:
+            return [], []
+        forwarding = pihole.get("conditional_forwarding")
+        if not (forwarding or pihole.get("local_records") or self.config.get("gateway_dns_names")):
+            return [], []
+        server = "127.0.0.1" if self.app["network"] == "host" else appliance_ipv4(self.config["network"])
+        search = [forwarding["domain"]] if forwarding else []
+        if (domain := self.config.get("domain")) and domain not in search:
+            search.append(domain)
+        if search and isinstance(self, GroupApp):
+            # Explicit --dns-search replaces Podman's default. Resolve service aliases first.
+            search.insert(0, "dns.podman")
+        return [server], search
+
+    def dns_args(self):
+        servers, search = self.container_dns()
+        return [arg for flag, values in (("--dns", servers), ("--dns-search", search))
+                for value in values for arg in (flag, value)]
+
+    def container_matches(self, info, image):
+        if not info or not info["State"]["Running"] or info["Image"] != image:
+            return False
+        # Podman records explicit flags here, even when Aardvark handles the queries.
+        host = info.get("HostConfig", {})
+        return (host.get("Dns") or [], host.get("DnsSearch") or []) == self.container_dns()
+
     def mount_specs(self, generation):
         result = [(self.data(generation), self.app["data_path"], "Z")]
         if bulk := self.bulk_data(generation):
@@ -278,8 +310,7 @@ class App:
     def matches(self, generation):
         info = self.inspect()
         mounts = self.mount_specs(generation) + self.serial_mounts()
-        return bool(info and info["State"]["Running"] and info["Image"] == generation["image"]
-                    and mounts_match(info, mounts))
+        return self.container_matches(info, generation["image"]) and mounts_match(info, mounts)
 
     def container_names(self):
         return (self.name,)
@@ -296,10 +327,11 @@ class App:
         mounts = self.mount_specs(generation)
         if not all(source.is_dir() for source, _, _ in mounts):
             raise RuntimeError("Generation data missing; refusing an empty replacement")
-        command("podman", "rm", "--force", "--ignore", self.name, timeout=90)
         a = self.app
-        args = ["--network", a["network"], "--env-file", str(CONFIG.parent / (a["name"] + ".env")),
+        args = ["--network", a["network"], *self.dns_args(), "--env-file", str(CONFIG.parent / (a["name"] + ".env")),
                 *mount_args(mounts + self.serial_mounts())]
+        self.stop()
+        self.remove()
         if a["privileged"]:
             args.append("--privileged")
         ports = a["ports"]
@@ -811,7 +843,7 @@ class JellyfinApp(App):
 
     def matches(self, generation):
         info = self.inspect()
-        if not (info and info["State"]["Running"] and info["Image"] == generation["image"]):
+        if not self.container_matches(info, generation["image"]):
             return False
         if not self.app["settings"].get("transmission") and any(
             mount.get("Destination") == TRANSMISSION_MEDIA_PATH for mount in info.get("Mounts", [])
@@ -843,7 +875,7 @@ class GroupApp(App):
         for component in self.components:
             info = self.inspect(self.component_name(component))
             _, target = self.mounts[component]
-            if not (info and info["State"]["Running"] and info["Image"] == generation["image"][component]
+            if not (self.container_matches(info, generation["image"][component])
                     and any(m.get("Source") == str(self.component_data(generation, component)) and m.get("Destination") == target
                             for m in info.get("Mounts", []))):
                 return False
@@ -936,7 +968,7 @@ class OpenWispApp(GroupApp):
     def matches(self, generation):
         for component in self.components:
             info = self.inspect(self.component_name(component))
-            if not (info and info["State"]["Running"] and info["Image"] == generation["image"][component]
+            if not (self.container_matches(info, generation["image"][component])
                     and mounts_match(info, self.component_mounts(self.data(generation), component))):
                 return False
         return True
@@ -947,12 +979,13 @@ class OpenWispApp(GroupApp):
             source.is_dir() for component in self.components for source, _, _ in self.component_mounts(directory, component)
         ):
             raise RuntimeError("OpenWISP generation data is missing")
+        dns = self.dns_args()
         self.stop()
         self.remove()
         network = self.name + "-network"
         command("podman", "network", "create", "--ignore", network)
         for component in reversed(self.components):
-            args = ["--network", network, "--network-alias", "postgres" if component == "database" else component,
+            args = ["--network", network, *dns, "--network-alias", "postgres" if component == "database" else component,
                     *mount_args(self.component_mounts(directory, component))]
             tail = []
             if component == "database":
@@ -1032,13 +1065,14 @@ class ImmichApp(GroupApp):
             (directory / name).is_file() for name in ("server.env", "database.env")
         ):
             raise RuntimeError("Generation data missing; refusing an empty replacement")
+        dns = self.dns_args()
         self.stop()
         self.remove()
         network = self.name + "-network"
         command("podman", "network", "create", "--ignore", network)
         for component in reversed(self.components):
             _, target = self.mounts[component]
-            args = ["--network", network, "--network-alias", "immich-machine-learning" if component == "machine-learning" else component,
+            args = ["--network", network, *dns, "--network-alias", "immich-machine-learning" if component == "machine-learning" else component,
                     "--volume", f"{self.component_data(generation, component)}:{target}:Z"]
             tail = []
             if component == "server":
@@ -1161,8 +1195,7 @@ class OpenCloudApp(App):
     def matches(self, generation):
         info = self.inspect()
         mounts = self.opencloud_mounts(self.data(generation), self.bulk_data(generation))
-        return bool(info and info["State"]["Running"] and info["Image"] == generation["image"]
-                    and mounts_match(info, mounts))
+        return self.container_matches(info, generation["image"]) and mounts_match(info, mounts)
 
     def start(self, generation):
         directory = self.data(generation)
@@ -1171,6 +1204,7 @@ class OpenCloudApp(App):
             (directory / name).is_file() for name in ("server.env", "config/opencloud.yaml")
         ):
             raise RuntimeError("Generation data missing; refusing an empty replacement")
+        dns = self.dns_args()
         self.stop()
         self.remove()
         hosts = self.config.get("gateway_hosts", {}).get(self.app["name"])
@@ -1179,7 +1213,7 @@ class OpenCloudApp(App):
                 "--unit=" + self.name + "-" + uuid.uuid4().hex,
                 "podman", "run", "--detach", "--name", self.name, "--pull=never",
                 "--restart=" + self.restart_policy(), "--log-driver=none", "--health-cmd=none", "--image-volume=ignore",
-                "--network", "bridge", *host_mapping, "--user", "1000:1000", *mount_args(mounts),
+                "--network", "bridge", *dns, *host_mapping, "--user", "1000:1000", *mount_args(mounts),
                 "--publish", f"{self.app['settings']['web_port']}:9200/tcp",
                 "--env-file", str(CONFIG.parent / (self.app["name"] + ".env")),
                 "--env-file", str(directory / "server.env"), generation["image"], "server", timeout=180)
@@ -1441,8 +1475,9 @@ def operate(config, action, root=ROOT, *, app_name=None, stopped_dir=STOPPED_APP
     if app_name is not None and not apps:
         print(f"No enabled application named {app_name!r}", file=sys.stderr)
         return 1
-    # Refresh the consumer after the producer has committed its active generation.
-    apps.sort(key=lambda app: isinstance(app, JellyfinApp) and bool(app.app["settings"].get("transmission")),
+    # Start DNS first and refresh Jellyfin after Transmission commits its generation.
+    apps.sort(key=lambda app: (app.app["kind"] != "pihole",
+                               isinstance(app, JellyfinApp) and bool(app.app["settings"].get("transmission"))),
               reverse=action == "stop")
     status = Status(config, root)
     failures = {}

@@ -108,6 +108,77 @@ class PowerLoss(BaseException):
     pass
 
 
+class ContainerDnsTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        apps = [
+            {"name": "dns", "kind": "pihole", "settings": {
+                "admin_password": "synthetic-test-password",
+                "conditional_forwarding": {"server": "192.0.2.1", "domain": "lan.example.net",
+                                           "networks": ["192.0.2.0/24"]}}},
+            {"name": "ha", "kind": "homeassistant"},
+            {"name": "photos", "kind": "immich"},
+            {"name": "video", "kind": "jellyfin", "settings": {"media": {"nvme": "films"}}},
+        ]
+        self.config = load(overrides=("apps=" + json.dumps(apps), 'domain="lan.example.net"', "storage.nvme_bulk_mib=4096"))
+        self.dns, self.ha, self.photos, self.video = [
+            runtime.app_instance(self.config, app, root, None) for app in self.config["apps"]]
+
+    def test_host_network_uses_loopback_without_making_pihole_depend_on_itself(self):
+        self.assertEqual(self.dns.dns_args(), [])
+        self.assertEqual(self.ha.dns_args(), ["--dns", "127.0.0.1", "--dns-search", "lan.example.net"])
+        self.dns.app["enabled"] = False
+        self.assertEqual(self.ha.dns_args(), [])
+        self.dns.app["enabled"] = True
+        self.dns.app["settings"]["conditional_forwarding"] = None
+        self.assertEqual(self.ha.dns_args(), [])
+
+    def test_group_keeps_private_aliases_ahead_of_dhcp_and_gateway_names(self):
+        self.config["network"]["address"] = "192.0.2.10/24"
+        self.config["domain"] = "example.net"
+        generation = {"image": {key: key for key in self.photos.components}, "data": "gen-" + "a" * 32}
+        directory = self.photos.data(generation)
+        directory.mkdir()
+        self.photos.seed(directory)
+        with patch.object(runtime, "command") as command:
+            self.photos.start(generation)
+        runs = [call.args for call in command.call_args_list if call.args[0] == "systemd-run"]
+        self.assertEqual(len(runs), len(self.photos.components))
+        for args in runs:
+            self.assertEqual(args[args.index("--dns") + 1], "192.0.2.10")
+            self.assertEqual([args[i + 1] for i, arg in enumerate(args) if arg == "--dns-search"],
+                             ["dns.podman", "lan.example.net", "example.net"])
+
+    def test_jellyfin_recreates_once_and_tracks_the_appliance_lease(self):
+        generation = {"image": "video", "data": "gen-" + "b" * 32}
+        self.video.state["active"] = generation
+        self.video.data(generation).mkdir()
+        info = {"Image": "video", "State": {"Running": True}, "HostConfig": {"Dns": [], "DnsSearch": None}}
+        with (patch.object(runtime, "appliance_ipv4", return_value="192.0.2.10") as address,
+              patch.object(runtime, "CONFIG", self.video.root / "config.json"),
+              patch.object(self.video, "media_paths", return_value={}),
+              patch.object(self.video, "inspect", return_value=info),
+              patch.object(self.video, "healthy", return_value=True),
+              patch.object(self.video, "wait_healthy", return_value=True),
+              patch.object(runtime, "command") as command):
+            (self.video.root / "jellyfin").mkdir()
+            info["Mounts"] = [{"Source": str(source), "Destination": target, "RW": not mode.startswith("ro")}
+                              for source, target, mode in self.video.mount_specs(generation)]
+            self.video.reconcile()
+            args = command.call_args.args
+            self.assertEqual(args[args.index("--dns") + 1], "192.0.2.10")
+            self.assertEqual(args.count("--dns-search"), 1)
+            self.assertEqual(args[args.index("--dns-search") + 1], "lan.example.net")
+            info["HostConfig"].update(Dns=["192.0.2.10"], DnsSearch=["lan.example.net"])
+            command.reset_mock()
+            self.video.reconcile()
+            command.assert_not_called()
+            address.return_value = "192.0.2.11"
+            self.assertFalse(self.video.matches(generation))
+
+
 class FakeApp(runtime.App):
     running = None
     unhealthy = set()
