@@ -1,5 +1,5 @@
 import {ago, alert, api, badge, btn, busy, card, confirmAction, date, div, el, hint, icon, input,
-  modal, notify, readings, tool} from "./ui.js";
+  modal, notify, readings, shutdownActive, tool} from "./ui.js";
 import {addApplication, appDiagnosticLink, applications, appsPage, appTable, setupProgress} from "./apps.js";
 import {accessPage, refreshAccess} from "./access.js";
 
@@ -143,6 +143,52 @@ function storage(status) {
     el("a", {href: "#diagnostics/host", "aria-label": "Host and disk diagnostics"}, icon("arrow-up-right")));
 }
 
+const storageStatuses = {
+  healthy: ["Healthy", "good"], failed: ["Failed", "bad"], warning: ["Warning", "warn"],
+  degraded: ["Degraded", "bad"], unavailable: ["Unavailable", "warn"], standby: ["Standby", ""],
+};
+
+function storageHealthMessages(health) {
+  return [health?.error, health?.stale && "Storage health readings are stale."].filter(Boolean);
+}
+
+function storageHealth(status, detailed = false) {
+  const health = status.storage_health;
+  if (!health || health.pending) return hint("Waiting for storage health readings.");
+  const drives = health?.drives || [];
+  const arrays = health?.arrays || [];
+  function row(reading, title, details) {
+    const [label, tone] = storageStatuses[reading.status] || storageStatuses.unavailable;
+    return div("disk", div("between wrap", el("strong", "", title), badge(label, health.stale ? "" : tone)),
+      details.length > 0 && hint(details.join(" · ")),
+      reading.issues.map(message => hint(message)));
+  }
+  return div("stack small", storageHealthMessages(health).map(message => alert(message)),
+    health?.checked_at && [
+      drives.map(drive => row(drive, drive.model || drive.device, [
+        (detailed || drive.slot != null) && drive.model && drive.device,
+        drive.slot != null && `JMS56x slot ${drive.slot}`,
+        detailed && drive.configured_device && drive.configured_device !== drive.device && drive.configured_device,
+        detailed && drive.serial && `Serial ${drive.serial}`,
+        drive.temperature != null && `${drive.temperature} °C`,
+        detailed && drive.attribute_check && "Health based on SMART attributes",
+      ].filter(Boolean))),
+      !drives.length && !health.error && hint("No SMART disks detected."),
+      arrays.map(array => row(array, array.name, [array.level, array.detail, array.scrub && `Scrub ${array.scrub}`].filter(Boolean))),
+      !arrays.length && detailed && hint("No Home Stack USB mirror or Linux MD array detected."),
+      detailed && hint("Checked " + date(health.checked_at)),
+    ]);
+}
+
+function storageProblems(status) {
+  const health = status.storage_health;
+  return [...storageHealthMessages(health), ...[...(health?.drives || []), ...(health?.arrays || [])]
+    .filter(reading => reading.issues.length).map(reading => {
+      const name = reading.name || (reading.slot == null ? reading.device : `${reading.device} slot ${reading.slot}`);
+      return `${name} · ${reading.issues.join(" · ")}`;
+    })];
+}
+
 function recordedFaults(status) {
   const items = Object.entries(status.report?.faults || {});
   for (const [pool, state] of Object.entries(status.report?.storage || {})) {
@@ -182,7 +228,7 @@ const jobs = {
   update: ["Update containers", "Pull and deploy changes for apps with automatic updates enabled.", "boxes"],
   "os-update": ["Update MicroOS", "Apply host updates. The appliance may reboot.", "server"],
   "usb-scrub": ["Scrub USB mirror", "Check both members of the mirror for data errors.", "database"],
-  poweroff: ["Power off"],
+  poweroff: ["Appliance shutdown"],
 };
 
 const maintenanceRunning = state => ["activating", "active", "deactivating", "reloading"].includes(state?.ActiveState);
@@ -212,14 +258,19 @@ function maintenanceNotice(status) {
     el("a", {href: "#maintenance", title: "Open Maintenance", "aria-label": "Open Maintenance"}, icon("arrow-right", 16))), "info");
 }
 
-const poweroffActive = phase => ["queued", "stopping", "powering-off"].includes(phase);
 const stopLabels = {pending: "Waiting", stopping: "Stopping", stopped: "Stopped", failed: "Stop failed"};
 
 function poweroffNotice(ctx, list) {
-  const {phase, apps, error} = ctx.poweroff || {};
+  const {action, phase, apps, error} = ctx.poweroff || {};
   if (!phase || phase === "idle") return null;
-  const message = {queued: "Power-off queued. Waiting for the controller.", stopping: "Stopping applications before power-off.",
-    "powering-off": "Applications stopped. Powering off the appliance…", failed: error}[phase];
+  const restart = action === "restart";
+  const message = {
+    queued: restart ? "Restart queued." : "Power-off queued.",
+    stopping: restart ? "Stopping applications before restart." : "Stopping applications before power-off.",
+    "powering-off": "Applications stopped. Powering off the appliance…",
+    restarting: "Applications stopped. Restarting the appliance…",
+    failed: error,
+  }[phase];
   return alert(div("stack small", el("p", {role: "status"}, message),
     ctx.poweroffDisconnected && hint("Dashboard connection lost. Showing the last shutdown reading."),
     Object.keys(apps).length > 0 && el("ul", "poweroff-progress", Object.entries(apps).map(([name, state]) =>
@@ -235,14 +286,14 @@ async function pollPoweroff(ctx) {
   ctx.poweroffTimer = null;
   ctx.poweroffPolling = true;
   try {
-    ctx.poweroff = await api("poweroff");
+    ctx.poweroff = await api("power");
     ctx.poweroffDisconnected = false;
   } catch {
     ctx.poweroffDisconnected = true;
   } finally {
     ctx.poweroffPolling = false;
     if (ctx.active()) {
-      if (poweroffActive(ctx.poweroff?.phase)) {
+      if (shutdownActive(ctx.poweroff?.phase)) {
         ctx.poweroffTimer = setTimeout(() => pollPoweroff(ctx), 1000);
       }
       ctx.render();
@@ -250,13 +301,24 @@ async function pollPoweroff(ctx) {
   }
 }
 
-async function requestPoweroff(ctx) {
-  if (!await confirmAction("Power off the appliance?", "Home Stack will stop its applications and then turn off the appliance.",
-    "Power off", true) || !ctx.active() || ctx.poweroffRequest) return;
+function powerMenu(ctx) {
+  ctx.powerButton = tool("Power menu", "power", null, {disabled: true, popovertarget: "power-menu"});
+  ctx.powerMenu = el("div", {id: "power-menu", popover: "auto", role: "group", "aria-label": "Appliance power"},
+    btn("Power off", "power", () => requestPower(ctx, "poweroff")),
+    btn("Restart", "rotate-cw", () => requestPower(ctx, "restart")));
+  return [ctx.powerButton, ctx.powerMenu];
+}
+
+async function requestPower(ctx, action) {
+  ctx.powerMenu.hidePopover();
+  const label = action === "restart" ? "Restart" : "Power off";
+  if (!await confirmAction(label + " the appliance?",
+    `Home Stack will stop its applications before it ${action === "restart" ? "restarts" : "powers off"}.`,
+    label, true) || !ctx.active() || ctx.powerButton.disabled) return;
   ctx.poweroffRequest = true;
   ctx.render();
   try {
-    ctx.poweroff = await api("poweroff", {confirm: true});
+    ctx.poweroff = await api("power", {action, confirm: true});
     if (ctx.active()) {
       pollPoweroff(ctx);
       ctx.refresh();
@@ -335,7 +397,8 @@ function diagnosticProblems(ctx, list) {
   const failed = Object.entries(status.actions).filter(([, unit]) => status.units[unit]?.ActiveState === "failed");
   const apps = list.filter(app => app.needsAttention);
   const faults = recordedFaults(status);
-  if (!failed.length && !apps.length && !faults.length) {
+  const storageIssues = storageProblems(status);
+  if (!failed.length && !apps.length && !faults.length && !storageIssues.length) {
     return hint(status.report ? "No current problems reported." : "Waiting for the controller status report.");
   }
   return div("stack",
@@ -352,7 +415,10 @@ function diagnosticProblems(ctx, list) {
       div("diagnostic-item", el("a", {href: appDiagnosticLink(app.name)}, app.label, icon("arrow-right", 15)),
         hint([app.state, app.outcome === "Check failed" && app.outcome,
           app.report?.setup?.status === "error" && "Setup failed"].filter(Boolean).join(" · "))))),
-    faults.length > 0 && div("stack small", el("h3", "", "Current recorded faults"), faultDetails(faults, list)));
+    faults.length > 0 && div("stack small", el("h3", "", "Current recorded faults"), faultDetails(faults, list)),
+    storageIssues.length > 0 && div("diagnostic-item",
+      el("a", {href: "#diagnostics/host"}, "Storage issues", icon("arrow-right", 15)),
+      storageIssues.map(message => hint(message))));
 }
 
 function jobDiagnostic(status, key, list) {
@@ -401,7 +467,8 @@ function diagnostics(ctx, list) {
   const summary = div("diagnostic-summary");
   ctx.updateDiagnostic = nextList => {
     const nextApp = app && nextList.find(a => a.name === key);
-    const content = check ? null : job ? jobDiagnostic(ctx.status, key, nextList) :
+    const content = view === "host" ? div("stack small", el("h3", "", "Drive and RAID health"), storageHealth(ctx.status, true)) :
+      check ? null : job ? jobDiagnostic(ctx.status, key, nextList) :
       nextApp ? appDiagnostic(ctx, nextApp) : diagnosticProblems(ctx, nextList);
     if (content && !summary.firstChild?.isEqualNode(content)) summary.replaceChildren(content);
   };
@@ -424,8 +491,11 @@ function render(ctx) {
   const heading = el("h1", "", title);
   ctx.refreshButton.disabled = !!(ctx.loading || ctx.accessLoading);
   ctx.refreshButton.classList.toggle("spin", ctx.refreshButton.disabled);
-  const shuttingDown = ctx.poweroffRequest || poweroffActive(ctx.poweroff?.phase);
-  if (ctx.poweroffButton) ctx.poweroffButton.disabled = !ctx.poweroff?.available || shuttingDown || !!ctx.error;
+  const shuttingDown = ctx.poweroffRequest || shutdownActive(ctx.poweroff?.phase);
+  if (ctx.powerButton) {
+    ctx.powerButton.disabled = !ctx.poweroff?.available || shuttingDown || !!ctx.error;
+    if (ctx.powerButton.disabled && ctx.powerMenu.matches(":popover-open")) ctx.powerMenu.hidePopover();
+  }
   ctx.checked.textContent = ctx.loading || ctx.accessLoading ? "Refreshing…" :
     ctx.updated ? "Updated " + ctx.updated.toLocaleTimeString() : "";
   if (setup) {
@@ -449,9 +519,9 @@ function render(ctx) {
     div("between", div("inline", icon("triangle-alert"), el("strong", "", "Recorded faults")),
       el("a", {href: "#diagnostics"}, "Diagnostics", icon("arrow-right", 15))),
     faultDetails(faults, list));
-  const issues = faults.length > 0 || list.some(a => a.needsAttention) ||
+  const issues = faults.length > 0 || storageProblems(status).length > 0 || list.some(a => a.needsAttention) ||
     Object.values(status.actions).some(unit => status.units[unit]?.ActiveState === "failed");
-  const allHealthy = status.report && !ctx.error && !shuttingDown && list.every(a => a.tone === "good");
+  const allHealthy = status.report && !status.storage_health?.pending && !ctx.error && !shuttingDown && list.every(a => a.tone === "good");
   const indicator = issues ? el("a", {href: "#diagnostics"}, badge("Needs attention", "bad")) :
     allHealthy ? badge("All systems operational", "good") : null;
   const top = div("page-title", div("inline wrap", heading, page === "overview" && indicator),
@@ -472,7 +542,10 @@ function render(ctx) {
     case "overview":
       items.push(metrics(ctx, list), div("overview-grid",
         card("Applications", appTable(ctx, list), el("a", {href: "#applications"}, "Manage", icon("arrow-right", 15))),
-        div("stack rail", storage(status), activity(ctx))));
+        div("stack rail", storage(status),
+          card("Drive and RAID health", div("pad", storageHealth(status)),
+            el("a", {href: "#diagnostics/host", "aria-label": "Drive and RAID details"}, icon("arrow-up-right"))),
+          activity(ctx))));
       break;
     case "applications": items.push(appsPage(ctx, list)); break;
     case "access": items.push(accessPage(ctx)); break;
@@ -507,7 +580,7 @@ async function refresh(ctx, manual = false) {
     ctx.status = await api("status");
     if (!ctx.poweroffPolling && !ctx.poweroffTimer && !ctx.poweroffRequest) {
       ctx.poweroff = ctx.status.poweroff;
-      if (poweroffActive(ctx.poweroff?.phase)) pollPoweroff(ctx);
+      if (shutdownActive(ctx.poweroff?.phase)) pollPoweroff(ctx);
     }
     ctx.updated = new Date();
     ctx.error = null;
@@ -517,7 +590,7 @@ async function refresh(ctx, manual = false) {
     ctx.loading = false;
     if (ctx.active()) {
       ctx.render();
-      const working = ctx.status && (!ctx.status.report || poweroffActive(ctx.poweroff?.phase) || Object.values(ctx.status.units).some(busy) ||
+      const working = ctx.status && (!ctx.status.report || shutdownActive(ctx.poweroff?.phase) || Object.values(ctx.status.units).some(busy) ||
         Object.values(ctx.status.actions).some(unit => maintenanceRunning(ctx.status.units[unit])));
       const delay = ctx.refreshAgain ? 100 : working ? 4000 : 30000;
       ctx.refreshAgain = false;
@@ -547,10 +620,9 @@ function dashboard(session) {
   ctx.server = div("server inline", session.setup ? brand() : "Home Stack");
   ctx.checked = el("span", "checked");
   ctx.refreshButton = tool("Refresh status", "refresh-cw", () => refresh(ctx, true));
-  if (!session.setup) ctx.poweroffButton = tool("Power off", "power", () => requestPoweroff(ctx), {disabled: true});
   const menu = tool("Open menu", "menu", () => ctx.shell.classList.add("menu-open"), {class: "mobile icon-btn"});
   const header = el("header", "topbar", div("inline", !session.setup && menu, ctx.server),
-    div("inline", ctx.checked, ctx.refreshButton, ctx.poweroffButton));
+    div("inline", ctx.checked, ctx.refreshButton, !session.setup && powerMenu(ctx)));
   ctx.shell = div(session.setup ? "setup" : "shell", !session.setup && navigation(ctx),
     !session.setup && el("button", {class: "scrim", "aria-label": "Dismiss menu", onclick: () => ctx.shell.classList.remove("menu-open")}),
     div("workspace", header, ctx.main));

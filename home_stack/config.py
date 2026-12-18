@@ -17,7 +17,7 @@ from runtime.dashboard_config import (DEFAULT_PORT, LOOPBACK, TLS_CERTIFICATE, T
 from runtime.gateway import listener_ports
 from runtime.images import (IMMICH_DATABASE, IMMICH_REDIS, OPENWISP_RELEASE_REPOSITORY,
                             deployment_name, image_references)
-from runtime.storage import UUID_RE
+from runtime.storage import UUID_RE, jms56x_probes
 from runtime.web import web_endpoints
 import re
 from urllib.parse import urlsplit
@@ -33,7 +33,7 @@ DEFAULTS = {
                 "random_delay_seconds": 600, "health_timeout_seconds": 600,
                 "health_successes": 3, "retry_failed_after_hours": 24},
     "notifications": {"webhook_url": None},
-    "storage": {"nvme_bulk_mib": 0, "usb_uuid": None},
+    "storage": {"nvme_bulk_mib": 0, "usb_uuid": None, "smart_jms56x": []},
     "pxe_fleet": None,
     "dashboard": None,
     "apps": [{"name": "pihole", "kind": "pihole"},
@@ -509,6 +509,7 @@ def load(path=None, overrides=()):
         raise ValueError("The NVMe bulk partition must be at least 512 MiB")
     if storage["usb_uuid"] is not None and not re.fullmatch(UUID_RE, line(storage["usb_uuid"], "storage.usb_uuid")):
         raise ValueError("storage.usb_uuid must be the Btrfs filesystem UUID")
+    jms56x_probes(storage["smart_jms56x"])
     strings(config["ssh_authorized_keys"], "ssh_authorized_keys")
     for key in config["ssh_authorized_keys"]:
         if not re.fullmatch(r"(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)) [A-Za-z0-9+/]+={0,3}(?: .*)?", key):

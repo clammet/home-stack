@@ -151,7 +151,7 @@ class DashboardOperationTests(unittest.TestCase):
         self.assertIsNone(report["apps"]["slow"]["healthy"])
         self.assertTrue(report["mounted"]["usb"])
 
-    def test_poweroff_queues_only_one_job_and_waits_for_its_status(self):
+    def test_power_actions_share_one_job_and_cannot_overlap_updates(self):
         unit = dashboard_ops.POWEROFF_UNIT
         idle = {"LoadState": "loaded", "ActiveState": "inactive", "Job": "0"}
         with tempfile.TemporaryDirectory() as tmp, patch.object(dashboard_ops, "POWEROFF_STATE", Path(tmp) / "shutdown.json"), \
@@ -159,13 +159,23 @@ class DashboardOperationTests(unittest.TestCase):
                 patch.object(dashboard_ops, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
             states.return_value[dashboard_ops.runtime_update.UNIT] = {**idle, "ActiveState": "activating"}
             self.assertEqual(dispatch("poweroff:start", {}, False)[0], 409)
+            self.assertEqual(dispatch("poweroff:restart", {}, False)[0], 409)
+            self.assertEqual(dispatch("poweroff:halt", {}, False)[0], 404)
             run.assert_not_called()
             del states.return_value[dashboard_ops.runtime_update.UNIT]
-            self.assertEqual(dispatch("poweroff:start", {}, False)[0], 202)
+            self.assertEqual(dispatch("poweroff:restart", {}, False)[0], 202)
+            self.assertEqual(dispatch("poweroff:start", {}, False)[0], 409)
             run.assert_called_once_with("systemctl", "--no-ask-password", "--no-block", "start", "--", unit)
             states.return_value[unit] = {**idle, "ActiveState": "activating"}
+            self.assertEqual(dispatch("poweroff:restart", {}, False)[0], 409)
+            status = dispatch("poweroff:status", {}, False)[1]
+            self.assertEqual((status["phase"], status["action"]), ("queued", "restart"))
+            dashboard_ops.atomic_json(dashboard_ops.POWEROFF_STATE, {"phase": "restarting", "action": "restart", "apps": {}})
+            states.return_value[unit] = idle
             self.assertEqual(dispatch("poweroff:start", {}, False)[0], 409)
-            self.assertEqual(dispatch("poweroff:status", {}, False)[1]["phase"], "queued")
+            states.return_value[unit] = {**idle, "ActiveState": "failed"}
+            self.assertEqual(dispatch("poweroff:status", {}, False)[1]["phase"], "failed")
+            self.assertEqual(dispatch("poweroff:start", {}, False)[1]["action"], "poweroff")
 
     @patch("runtime.dashboard_ops.run")
     def test_actions_only_queue_the_configured_systemd_services(self, run):
@@ -228,7 +238,7 @@ class DashboardOperationTests(unittest.TestCase):
 
 @unittest.skipUnless(find_spec("fido2"), "requires the dashboard's FIDO2 dependency")
 class DashboardPasskeyTests(unittest.TestCase):
-    def test_poweroff_requires_an_owner_session_same_origin_and_confirmation(self):
+    def test_power_actions_require_an_owner_session_same_origin_and_confirmation(self):
         from runtime.dashboard import DashboardServer, Handler
 
         origin = "http://localhost:8765"
@@ -245,20 +255,29 @@ class DashboardPasskeyTests(unittest.TestCase):
                 try:
                     dashboard.auth.sessions["owner"] = (time.monotonic() + 60, None)
 
-                    def request(body, *, authorized=True, request_origin=origin):
+                    def request(body, *, path="/api/power", authorized=True, request_origin=origin):
                         headers = {"Host": "localhost:8765", "Origin": request_origin, "Content-Type": "application/json"}
                         if authorized:
                             headers["Cookie"] = f"{dashboard.auth.cookie}=owner"
-                        connection.request("POST", "/api/poweroff", json.dumps(body), headers)
+                        connection.request("POST", path, json.dumps(body), headers)
                         response = connection.getresponse()
                         response.read()
                         return response.status
 
-                    self.assertEqual(request({"confirm": True}, authorized=False), 401)
-                    self.assertEqual(request({"confirm": True}, request_origin="https://elsewhere.example"), 403)
-                    self.assertEqual(request({"confirm": 1}), 400)
+                    self.assertEqual(request({"confirm": True}), 400)
+                    self.assertEqual(request({"confirm": True, "action": "halt"}), 400)
+                    self.assertEqual(request({"confirm": True, "action": "restart"}, path="/api/poweroff"), 400)
                     operation.assert_not_called()
-                    self.assertEqual(request({"confirm": True}), 202)
+                    for action, expected in (("poweroff", "poweroff:start"), ("restart", "poweroff:restart")):
+                        operation.reset_mock()
+                        body = {"action": action, "confirm": True}
+                        self.assertEqual(request(body, authorized=False), 401)
+                        self.assertEqual(request(body, request_origin="https://elsewhere.example"), 403)
+                        self.assertEqual(request({**body, "confirm": 1}), 400)
+                        operation.assert_not_called()
+                        self.assertEqual(request(body), 202)
+                        self.assertEqual(operation.call_args.args[1], expected)
+                    self.assertEqual(request({"confirm": True}, path="/api/poweroff"), 202)
                     self.assertEqual(operation.call_args.args[1], "poweroff:start")
                 finally:
                     connection.close()

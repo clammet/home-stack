@@ -212,6 +212,12 @@ def dashboard_seed(settings, fleet, payload, units):
     write(payload, "runtime_bundle.py", Path(runtime_bundle.__file__).read_text())
     write(units, runtime_bundle.UPDATE_UNIT, runtime_bundle.UPDATE_SERVICE, 0o644)
     write(units, runtime_bundle.POWEROFF_UNIT, runtime_bundle.POWEROFF_SERVICE, 0o644)
+    storage_drop_in = Path(runtime_bundle.STORAGE_HEALTH_DROP_IN)
+    for name, unit in runtime_bundle.STORAGE_HEALTH_UNITS.items():
+        if name == runtime_bundle.STORAGE_HEALTH_DROP_IN:
+            write(payload, storage_drop_in.name, unit, 0o644)
+        else:
+            write(units, name, unit, 0o644)
     config = dict(settings, fleet=fleet is not None, fleet_dashboard=bool(fleet and fleet["dashboard"]))
     tls = config["tls"]
     config["tls"] = tls is not None
@@ -284,7 +290,8 @@ for asset in payload/dashboard/*; do
     chmod -R a+rX "{target}/${{asset##*/}}"
 done
 install -m 640 -g home-stack-dashboard payload/dashboard.json {target}/settings.json
-{tls_install}install -m 600 payload/dashboard_ops.py payload/dashboard_apps.py payload/runtime_update.py payload/runtime_bundle.py {etc / 'home-stack'}/
+{tls_install}install -m 600 payload/dashboard_ops.py payload/dashboard_apps.py payload/storage_health.py payload/runtime_update.py payload/runtime_bundle.py {etc / 'home-stack'}/
+install -Dm644 payload/{storage_drop_in.name} {etc / 'systemd/system' / storage_drop_in}
 """
 
 
@@ -390,7 +397,7 @@ WantedBy=timers.target
         packages += " btrfsprogs util-linux"
     if dashboard:
         crypto_version = 42 if dashboard.get("proxy") else 40
-        packages += f" 'python3dist(cryptography) >= {crypto_version}' iproute2 procps"
+        packages += f" 'python3dist(cryptography) >= {crypto_version}' iproute2 procps smartmontools"
         if dashboard.get("proxy"):
             packages += " nginx certbot policycoreutils policycoreutils-python-utils"
         if subdomains:

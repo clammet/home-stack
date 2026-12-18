@@ -1,5 +1,5 @@
 import {ago, alert, api, badge, btn, busy, check, confirmAction, date, detail, div, el, field, hint,
-  icon, input, link, modal, notify, readings, select, tool} from "./ui.js";
+  icon, input, link, modal, notify, readings, select, shutdownActive, tool} from "./ui.js";
 
 const fleet = "pxe-fleet.service";
 const presets = new Map([
@@ -110,7 +110,7 @@ function controls(ctx, app, full = false, close) {
   const actions = full ? ["start", "stop", "restart", "update"] : ["update", "restart", lifecycle];
   const group = div("controls", actions.map(action => {
     const available = ctx.status.units[app.units[action]]?.LoadState === "loaded";
-    const reason = ["queued", "stopping", "powering-off"].includes(ctx.poweroff?.phase) ? "The appliance is powering off" :
+    const reason = shutdownActive(ctx.poweroff?.phase) ? "The appliance is shutting down" :
       action === "update" && app.isFleet && !app.units.update ? "Fleet uses a local image" :
       !available ? "Service unavailable" : app.pending ? "An action is running" :
       action === "update" && (app.stopped || (app.isFleet && !app.healthy)) ? "Start the application first" :

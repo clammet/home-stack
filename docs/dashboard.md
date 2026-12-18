@@ -14,6 +14,35 @@ Home Assistant setup details show the failing steps and the requested entity ID 
 
 Diagnostics also runs fixed checks for the host and disks, containers, networking, timers, and the maintenance journal. Job journals and each application's **Journal** tab use the current boot. The appliance logging policy controls which entries are retained. Recent activity stores the last 24 controller actions and image update results.
 
+## Drive and RAID health
+
+**Overview → Drive and RAID health** shows each drive's SMART status and temperature when available. **Diagnostics → Host and disks** also shows device paths, serial numbers and the time of the last reading. Storage warnings and failures appear under **Diagnostics → Problems**. The background check runs after boot and five minutes after each completed check. **Refresh status** shows the latest completed check.
+
+The dashboard checks the configured USB mirror for both Btrfs RAID1 members, device error counters and scrub results. It also shows degraded arrays and synchronization activity for Linux MD RAID. A hardware RAID enclosure can expose a single logical disk. When it does, the enclosure's own RAID state requires its management tools. [Btrfs device statistics](https://btrfs.readthedocs.io/en/latest/btrfs-device.html#device-stats) · [Linux MD array status](https://docs.kernel.org/admin-guide/md.html#md-devices-in-sysfs)
+
+New dashboard installations include `smartmontools`. On an existing MicroOS appliance, install it if `smartctl` is absent. Run the following before staging the [runtime update](runtime-updates.md) that contains storage monitoring, or reboot into the package snapshot if you already installed the runtime. [SUSE transactional updates](https://documentation.suse.com/sle-micro/6.1/html/Micro-transactional-updates/index.html)
+
+```sh
+sudo transactional-update --continue pkg install smartmontools
+```
+
+### JMicron JMS56x enclosures
+
+Add `smart_jms56x` under `storage` in your private `config.json`. On a provisioned appliance, merge the same setting into `storage` in the root filesystem's `etc/home-stack/config.json`. Use a stable `by-id/` or `by-path/` name relative to the Linux disk symlink directory. Verify that each link resolves to the whole USB disk you already tested with `smartctl`. Use one entry per occupied slot. When both slots use the same Linux disk node, repeat the device name with the other slot number.
+
+```json
+{
+  "storage": {
+    "smart_jms56x": [
+      {"device": "by-id/usb-YOUR_ENCLOSURE", "slot": 0},
+      {"device": "by-id/usb-YOUR_ENCLOSURE", "slot": 1}
+    ]
+  }
+}
+```
+
+Home Stack reads the configured slots in order. JMS56x passthrough uses LBA 33 for bridge commands and relies on `smartctl` to restore the sector when it closes the device. Configure only verified JMS56x devices and let each check finish. The bridge may wake disks during a check. [smartctl JMS56x options and sector handling](https://manpages.debian.org/trixie/smartmontools/smartctl.8.en.html)
+
 ## Add an application
 
 Choose **Add application** from Overview or Applications. The dashboard supports one unprivileged, bridge-networked container per new application. For example, an HTTP service might use these values.
@@ -53,7 +82,7 @@ Use the row shortcuts or select the application name for **Start**, **Stop**, an
 
 For PXE Fleet, **Restart** restarts `pxe-fleet.service` so it can load the saved Fleet configuration. It also briefly interrupts the client dashboard.
 
-To turn off the appliance, select **Power off** in the dashboard header and confirm. The dashboard shows each application's progress while Home Stack stops its containers and PXE Fleet. If a stop fails, the appliance stays on and the dashboard links to the shutdown journal. Applications that have stopped can be started from the dashboard or by rebooting.
+Open the **Power menu** in the dashboard header, choose **Power off** or **Restart**, and confirm. Both options stop applications and PXE Fleet before turning off or restarting the appliance. The dashboard shows each application's progress. If a stop fails, Home Stack cancels the power action and links to the shutdown journal. You can start any stopped applications from the dashboard.
 
 ## Check for application updates
 

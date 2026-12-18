@@ -42,6 +42,7 @@ export const select = (name, options, value, attrs) => el("select", {name, ...at
   Object.entries(options).map(([key, label]) => el("option", {value: key, selected: key === value}, label)));
 export const check = (name, text, checked) => el("label", "check", input(name, "on", {type: "checkbox", checked}), text);
 export const busy = state => Number(state?.Job) > 0 || ["activating", "deactivating", "reloading"].includes(state?.ActiveState);
+export const shutdownActive = phase => ["queued", "stopping", "powering-off", "restarting"].includes(phase);
 export const date = seconds => new Date(seconds * 1000).toLocaleString();
 export function ago(seconds) {
   const dt = Math.max(0, Date.now() / 1000 - seconds);

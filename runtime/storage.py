@@ -6,10 +6,32 @@ import subprocess
 POOL_ROOT = Path("/srv/bulk")
 POOL_UUID_KEYS = {"nvme": "nvme_uuid", "usb": "usb_uuid"}
 UUID_RE = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+JMS_DEVICE = re.compile(r"by-(?:id|path)/[A-Za-z0-9][A-Za-z0-9_.:+-]{0,254}")
 
 
 class StorageUnavailable(RuntimeError):
     pass
+
+
+class MirrorDegraded(StorageUnavailable):
+    pass
+
+
+def jms56x_probes(value):
+    if not isinstance(value, list):
+        raise ValueError("storage.smart_jms56x must be a list of device and slot objects")
+    probes = []
+    for entry in value:
+        if not isinstance(entry, dict) or entry.keys() != {"device", "slot"}:
+            raise ValueError("storage.smart_jms56x entries require device and slot")
+        device, slot = entry["device"], entry["slot"]
+        if (not isinstance(device, str) or not JMS_DEVICE.fullmatch(device) or
+                re.search(r"-part[0-9]+$", device) or type(slot) is not int or slot not in (0, 1)):
+            raise ValueError("storage.smart_jms56x requires a whole-disk by-id or by-path name and slot 0 or 1")
+        if (device, slot) in probes:
+            raise ValueError("storage.smart_jms56x contains a duplicate device and slot")
+        probes.append((device, slot))
+    return probes
 
 
 def mount_unit(pool):
@@ -56,15 +78,21 @@ class Storage:
             except (OSError, RuntimeError, subprocess.TimeoutExpired):
                 pass  # The exact mount check below reports the storage fault.
         root = self.path(pool)
-        if pool != "usb":
-            return
+        if pool == "usb":
+            self.verify_usb_mirror(root)
+
+    def verify_usb_mirror(self, root):
         try:
             devices = self.command("btrfs", "filesystem", "show", str(root), timeout=10)
-            usage = self.command("btrfs", "filesystem", "usage", "--raw", str(root), timeout=10)
-            if not re.search(r"(?m)^\s*Total devices 2\s+FS bytes used", devices) or "missing" in devices.lower():
+            if "missing" in devices.lower():
+                raise MirrorDegraded("USB mirror has a missing Btrfs member")
+            if not re.search(r"(?m)^\s*Total devices 2\s+FS bytes used", devices):
                 raise ValueError
+            usage = self.command("btrfs", "filesystem", "usage", "--raw", str(root), timeout=10)
             for kind in ("Data", "Metadata"):
                 if re.findall(rf"(?m)^\s*{kind},([^:]+):", usage) != ["RAID1"]:
                     raise ValueError
+        except MirrorDegraded:
+            raise
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
             raise StorageUnavailable("USB pool requires both members and Btrfs RAID1 for data and metadata") from None

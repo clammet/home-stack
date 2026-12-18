@@ -29,37 +29,51 @@ class ApplianceShutdownTests(unittest.TestCase):
                                 for name, kind in (("dns", "pihole"), ("mqtt", "mosquitto"), ("photos", "immich"),
                                                    ("media", "jellyfin"), ("ha", "homeassistant"))], "fleet_ports": []}
 
-    def test_poweroff_stops_writers_before_their_dependencies_and_publishes_progress(self):
-        events = []
+    def run_shutdown(self, action):
+        runtime.atomic_json(self.state, {"phase": "queued", "action": action, "apps": {}})
+        return runtime.shutdown(self.config, self.root, state_path=self.state, stopped_dir=self.stopped)
 
+    def test_both_power_actions_stop_writers_before_dependencies_and_publish_progress(self):
         def command(*args, **kwargs):
             events.append((args, runtime.read_poweroff(self.state)))
 
-        with patch.object(runtime, "command", side_effect=command), patch.object(runtime.time, "sleep"):
-            self.assertEqual(runtime.poweroff(self.config, self.root, state_path=self.state, stopped_dir=self.stopped), 0)
-        self.assertEqual([args[-1] for args, _ in events], [
-            "home-stack-media", "home-stack-photos", "home-stack-photos-machine-learning", "home-stack-photos-redis",
-            "home-stack-photos-database", "home-stack-ha", "pxe-fleet.service", "home-stack-mqtt", "home-stack-dns", "poweroff",
-        ])
-        self.assertEqual(events[1][1]["apps"]["photos"], "stopping")
-        self.assertEqual(events[1][1]["apps"]["media"], "stopped")
-        self.assertEqual(events[-1][1]["phase"], "powering-off")
-        self.assertEqual(set(events[-1][1]["apps"].values()), {"stopped"})
-        self.assertEqual({item.name for item in self.stopped.iterdir()}, {"media", "photos", "ha", "mqtt", "dns"})
+        for action, target, phase in (("poweroff", "poweroff", "powering-off"), ("restart", "reboot", "restarting")):
+            events = []
+            with self.subTest(action=action), patch.object(runtime, "command", side_effect=command), \
+                    patch.object(runtime.time, "sleep"):
+                self.assertEqual(self.run_shutdown(action), 0)
+                self.assertEqual([args[-1] for args, _ in events[:-1]], [
+                    "home-stack-media", "home-stack-photos", "home-stack-photos-machine-learning", "home-stack-photos-redis",
+                    "home-stack-photos-database", "home-stack-ha", "pxe-fleet.service", "home-stack-mqtt", "home-stack-dns",
+                ])
+                self.assertEqual(events[1][1]["apps"]["photos"], "stopping")
+                self.assertEqual(events[1][1]["apps"]["media"], "stopped")
+                self.assertEqual(events[-1][0], ("systemctl", "--no-ask-password", target))
+                self.assertEqual(events[-1][1]["phase"], phase)
+                self.assertTrue(all(state["action"] == action for _, state in events))
+                self.assertEqual(set(events[-1][1]["apps"].values()), {"stopped"})
+                self.assertEqual({item.name for item in self.stopped.iterdir()}, {"media", "photos", "ha", "mqtt", "dns"})
 
     def test_failed_stop_preserves_its_dependencies_and_keeps_the_appliance_on(self):
         def command(*args, **kwargs):
             if args[-1] == "home-stack-photos":
                 raise RuntimeError("Podman stop failed")
 
-        with patch.object(runtime, "command", side_effect=command) as commands:
-            self.assertEqual(runtime.poweroff(self.config, self.root, state_path=self.state, stopped_dir=self.stopped), 1)
-        targets = {call.args[-1] for call in commands.call_args_list}
-        self.assertNotIn("poweroff", targets)
-        self.assertNotIn("home-stack-photos-database", targets)
-        self.assertEqual(runtime.read_poweroff(self.state)["apps"]["photos"], "failed")
-        self.assertFalse((self.stopped / "photos").exists())
-        self.assertTrue((self.stopped / "ha").exists())
+        for action in ("poweroff", "restart"):
+            with self.subTest(action=action), patch.object(runtime, "command", side_effect=command) as commands:
+                self.assertEqual(self.run_shutdown(action), 1)
+                targets = {call.args[-1] for call in commands.call_args_list}
+                self.assertFalse(targets & {"poweroff", "reboot", "home-stack-photos-database"})
+                self.assertEqual(runtime.read_poweroff(self.state)["apps"]["photos"], "failed")
+                self.assertFalse((self.stopped / "photos").exists())
+                self.assertTrue((self.stopped / "ha").exists())
+
+    def test_shutdown_rejects_unknown_or_already_consumed_requests_before_stopping_apps(self):
+        with patch.object(runtime, "command") as command:
+            self.assertEqual(self.run_shutdown("halt"), 1)
+            runtime.atomic_json(self.state, {"phase": "failed", "action": "restart", "apps": {}})
+            self.assertEqual(runtime.shutdown(self.config, self.root, state_path=self.state, stopped_dir=self.stopped), 1)
+            command.assert_not_called()
 
     def test_status_reads_apps_and_durable_activity_while_maintenance_holds_the_lock(self):
         config = {"apps": [self.config["apps"][0], self.config["apps"][-1]]}

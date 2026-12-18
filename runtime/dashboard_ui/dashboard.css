@@ -103,6 +103,7 @@ button, a, input, select {transition: background-color .15s, color .15s, border-
 .badge::before {content: ""; border-radius: 50%; width: 6px; height: 6px; background: currentColor}
 .good {color: var(--green)}
 .bad {color: var(--red)}
+.badge.warn {color: var(--warning)}
 .info {color: var(--accent)}
 .good::before {background: #12ae82}
 .page-title .inline {gap: 15px}
@@ -156,6 +157,12 @@ button, a, input, select {transition: background-color .15s, color .15s, border-
 .workspace {margin-left: var(--sidebar)}
 .topbar {display: flex; align-items: center; justify-content: space-between; background: var(--surface); border-bottom: 1px solid var(--line); min-height: 66px; padding: 0 var(--pad)}
 .topbar .icon-btn {border: 1px solid var(--line); width: 33px; height: 33px}
+#power-menu {
+  position: absolute; inset: 56px var(--pad) auto auto; margin: 0; padding: 6px; min-width: 155px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 6px 24px #0b163622
+}
+#power-menu .btn {width: 100%; justify-content: flex-start; gap: 10px; border: none; box-shadow: none; min-height: 40px}
+#power-menu .power {color: var(--red)}
 .poweroff-progress {display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: 6px 22px; list-style: none; margin: 0; padding: 0}
 .server {font-size: 13px; color: var(--secondary)}
 .server strong {color: var(--ink); font-weight: 600}

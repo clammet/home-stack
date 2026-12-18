@@ -43,7 +43,7 @@ STOPPED_APPS = Path("/run/home-stack-stopped")
 MAINTENANCE_LOCK = Path(os.sep, "run", "home-stack.lock")
 POWEROFF_UNIT = "home-stack-poweroff.service"
 POWEROFF_STATE = MAINTENANCE_LOCK.with_name("home-stack-poweroff.json")
-POWEROFF_ACTIVE = ("queued", "stopping", "powering-off")
+POWEROFF_ACTIVE = ("queued", "stopping", "powering-off", "restarting")
 APP_CONTROL_ACTIONS = ("start", "stop", "restart")
 CANARY = "home-stack-health.test"
 CANARY_IP = "192.0.2.1"
@@ -1375,12 +1375,20 @@ def read_poweroff(path=None):
         return {"phase": "idle", "apps": {}}
 
 
-def poweroff(config, root=ROOT, *, state_path=None, stopped_dir=STOPPED_APPS):
+def shutdown(config, root=ROOT, *, action=None, state_path=None, stopped_dir=STOPPED_APPS):
     if __package__:
         from .fleet_update import UNIT as fleet_unit
     else:
         from fleet_update import UNIT as fleet_unit
 
+    path = state_path or POWEROFF_STATE
+    if action is None:
+        request = read_poweroff(path)
+        if request.get("phase") == "queued":
+            action = request.get("action")
+    if action not in ("poweroff", "restart"):
+        print("No valid appliance power action queued", file=sys.stderr)
+        return 1
     storage = Storage(config.get("storage", {}), command)
     # Keep name resolution and MQTT available until their consumers are stopped.
     priority = {"jellyfin": 0, "mosquitto": 3, "pihole": 4}
@@ -1392,8 +1400,7 @@ def poweroff(config, root=ROOT, *, state_path=None, stopped_dir=STOPPED_APPS):
     if "fleet_ports" in config:
         steps.append((2, fleet_unit, lambda: command("systemctl", "--no-ask-password", "stop", "--", fleet_unit, timeout=90)))
     steps.sort(key=lambda step: step[0])
-    progress = {"phase": "stopping", "apps": dict.fromkeys((name for _, name, _ in steps), "pending")}
-    path = state_path or POWEROFF_STATE
+    progress = {"action": action, "phase": "stopping", "apps": dict.fromkeys((name for _, name, _ in steps), "pending")}
     atomic_json(path, progress)
     stopped_dir.mkdir(mode=0o700, exist_ok=True)
     for _, name, stop in steps:
@@ -1411,15 +1418,16 @@ def poweroff(config, root=ROOT, *, state_path=None, stopped_dir=STOPPED_APPS):
     if "failed" in progress["apps"].values():
         progress.update(phase="failed", error="An application could not be stopped. The appliance is still on.")
     else:
-        progress["phase"] = "powering-off"
+        progress["phase"] = "restarting" if action == "restart" else "powering-off"
         atomic_json(path, progress)
         time.sleep(3)  # Give the dashboard a chance to read the final state.
         try:
-            command("systemctl", "--no-ask-password", "poweroff", timeout=10)
+            command("systemctl", "--no-ask-password", "reboot" if action == "restart" else "poweroff", timeout=10)
             return 0
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-            print(f"Could not power off: {error}", file=sys.stderr)
-            progress.update(phase="failed", error="Could not power off the appliance. Check the shutdown journal.")
+            verb = "restart" if action == "restart" else "power off"
+            print(f"Could not {verb}: {error}", file=sys.stderr)
+            progress.update(phase="failed", error=f"Could not {verb} the appliance. Check the shutdown journal.")
     atomic_json(path, progress)
     return 1
 
@@ -1572,7 +1580,8 @@ def operate(config, action, root=ROOT, *, app_name=None, stopped_dir=STOPPED_APP
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("reconcile", "update", "check", "status", "os-update", "poweroff", *APP_CONTROL_ACTIONS))
+    parser.add_argument("action", choices=("reconcile", "update", "check", "status", "os-update", "poweroff", "shutdown",
+                                           *APP_CONTROL_ACTIONS))
     parser.add_argument("--app", help="Target one enabled application for a lifecycle action or manual update")
     parser.add_argument("--no-wait", action="store_true", help=argparse.SUPPRESS)  # Compatibility with older dashboard releases.
     parser.add_argument("--stream", action="store_true", help="Emit status as individual readings are ready")
@@ -1590,8 +1599,10 @@ def main():
     with MAINTENANCE_LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         config = json.loads(CONFIG.read_text())
+        if args.action == "shutdown":
+            raise SystemExit(shutdown(config))
         if args.action == "poweroff":
-            raise SystemExit(poweroff(config))
+            raise SystemExit(shutdown(config, action="poweroff"))
         result = operate(config, args.action, app_name=args.app)
         if args.action == "update" and args.app is None and config.get("fleet_auto_update") is True:
             if __package__:
