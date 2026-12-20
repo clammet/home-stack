@@ -77,7 +77,7 @@ enabled. Complete those fields in the private Home Stack configuration and apply
 the resulting configuration and thermostat seed before commissioning the client.
 
 The client dashboard saves changes to the appliance's generated Fleet config.
-Choose **Restart** in the **PXE Fleet** row on Home Stack to apply them. Carry the changes back to the private
+Fleet applies client edits automatically. Carry the changes back to the private
 `config.json` before reprovisioning, which regenerates the installed config.
 
 ## Commission the deployment
@@ -89,4 +89,17 @@ Choose **Restart** in the **PXE Fleet** row on Home Stack to apply them. Carry t
 5. Verify closure, position feedback and a small controlled opening on the bench before enabling Heat or Auto. Check behavior during Pi, USB, broker, network and power interruptions. A powered-off or disconnected actuator can leave the valve at its last position. Provide a separate fail-close mechanism if the installation requires one.
 6. Confirm the Pi boots with NFS disabled for an Alpine-only deployment. While heating, take Home Stack offline and verify that local valve control continues. Restore the server before rebooting the Pi and check that synchronized settings come back. Back up the Fleet state and Home Stack app data before an appliance reflash or in-place controller upgrade.
 
-Restart `pxe-fleet.service` to apply an edited Fleet configuration. To check for a new controller image from the host, start `home-stack-fleet-update.service`. The job validates a changed image before restarting Fleet and restores the previous image if the client control endpoint fails verification. The controller and previous image use the same persistent Fleet data. Set `pxe_fleet.auto_update` to `true` when provisioning to opt in to scheduled container updates, or enable the setting in the dashboard afterward.
+## Update the controller
+
+To check for a new controller image from the host, start
+`home-stack-fleet-update.service`. The job validates a changed image before
+restarting Fleet and restores the previous image if readiness checks fail.
+Both images use the same persistent Fleet data.
+
+With automatic addressing and no clients, Fleet waits for the first client
+before starting boot services. Home Stack accepts this paused state only when
+the dashboard responds and reports no errors. A running controller must still
+answer on its client control port.
+
+Set `pxe_fleet.auto_update` to `true` when provisioning to opt in to scheduled
+container updates, or enable the setting in the dashboard afterward.

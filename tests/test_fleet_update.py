@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 from runtime import controller, fleet_update
 
@@ -98,6 +98,50 @@ class FleetUpdateTests(unittest.TestCase):
                 self.assertFalse(self.pending.exists())
                 status = controller.Status({}, self.root).state
                 self.assertEqual(status["updates"][fleet_update.UNIT]["result"], "updated" if healthy else "failed")
+
+    def probe(self, cfg, state, control_status=404):
+        # Execute the same Python passed to podman exec without requiring a Fleet installation.
+        server = Mock()
+        server.validate.return_value = dict(cfg, control_port=8099)
+        server.resolve_server_ip.return_value = "192.0.2.10"
+        with patch.dict("sys.modules", {"fleet.server": server}), \
+                patch.dict(os.environ, PXE_FLEET_DASHBOARD_SOCKET="test.sock"), \
+                patch("socket.socket"), patch("http.client.HTTPResponse") as dashboard, \
+                patch("http.client.HTTPConnection") as control:
+            dashboard.return_value.status = 200
+            dashboard.return_value.read.return_value = json.dumps(state)
+            control.return_value.getresponse.return_value.status = control_status
+            try:
+                exec(fleet_update.PROBE, {})
+            except SystemExit as result:
+                ready = result.code == 0
+            else:
+                ready = True
+            server.validate.assert_called_once_with(server.parse_config.return_value, require_client=False)
+            return ready, control.call_args
+
+    def test_readiness_accepts_only_a_healthy_dashboard_waiting_for_its_first_client(self):
+        cfg = dict(server_ip=None, clients=[])
+        idle = dict(controller_status="paused", clients=[], server=None, startup_error=None,
+                    config_errors=[], reload_error=None)
+        self.assertEqual(self.probe(cfg, idle), (True, None))
+        for change in (dict(startup_error="bind failed"), dict(config_errors=["invalid"]),
+                       dict(reload_error="reload failed"), dict(controller_status="starting"),
+                       dict(clients=[{}]), dict(server="192.0.2.10")):
+            with self.subTest(change=change):
+                self.assertFalse(self.probe(cfg, {**idle, **change})[0])
+        for change in (dict(clients=[{}]), dict(server_ip="192.0.2.10")):
+            with self.subTest(change=change):
+                self.assertFalse(self.probe({**cfg, **change}, idle)[0])
+
+    def test_running_controller_requires_control_listener_even_after_last_removal(self):
+        state = dict(controller_status="running", server="192.0.2.20", startup_error=None,
+                     config_errors=[], reload_error=None)
+        for clients, address in (([], "192.0.2.20"), ([{}], "192.0.2.10")):
+            cfg = dict(server_ip=None, clients=clients)
+            current = dict(state, clients=clients)
+            self.assertEqual(self.probe(cfg, current), (True, call(address, 8099, timeout=2)))
+            self.assertFalse(self.probe(cfg, current, control_status=503)[0])
 
     def test_readiness_requires_one_stable_container_instance(self):
         containers = [(CANDIDATE, id_) for id_ in ("trial-1", "trial-1", "trial-2", "trial-2", "trial-2")]

@@ -39,6 +39,8 @@ from pathlib import Path
 import socket
 from fleet.server import parse_config, read_config, resolve_server_ip, validate
 
+cfg = validate(parse_config(read_config(Path(os.sep, 'config', 'fleet.yaml'))), require_client=False)
+address = cfg['server_ip']
 if path := os.environ.get('PXE_FLEET_DASHBOARD_SOCKET'):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(2)
@@ -46,10 +48,21 @@ if path := os.environ.get('PXE_FLEET_DASHBOARD_SOCKET'):
         sock.sendall(b'GET /api/fleet HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n')
         response = http.client.HTTPResponse(sock)
         response.begin()
-        if response.status != 200 or json.loads(response.read(1024 * 1024))['controller_status'] != 'running':
+        if response.status != 200:
             raise SystemExit(1)
-cfg = validate(parse_config(read_config(Path(os.sep, 'config', 'fleet.yaml'))))
-connection = http.client.HTTPConnection(resolve_server_ip(cfg), cfg['control_port'], timeout=2)
+        state = json.loads(response.read(1024 * 1024))
+    if state['startup_error'] or state['config_errors'] or state['reload_error']:
+        raise SystemExit(1)
+    # With automatic addressing, Fleet waits for its first client before
+    # opening the control listener. The dashboard is the only endpoint then.
+    if not cfg.get('clients') and address is None and state['clients'] == []:
+        if state['controller_status'] == 'paused' and state['server'] is None:
+            raise SystemExit(0)
+        # Removing the last client can leave the existing listener running.
+        address = state['server']
+    if state['controller_status'] != 'running':
+        raise SystemExit(1)
+connection = http.client.HTTPConnection(address or resolve_server_ip(cfg), cfg['control_port'], timeout=2)
 try:
     connection.request('GET', '/')
     if connection.getresponse().status != 404:
