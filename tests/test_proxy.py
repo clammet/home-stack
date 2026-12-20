@@ -112,6 +112,12 @@ class ProxyOperationTests(unittest.TestCase):
         self.live = live.start()
         self.addCleanup(live.stop)
 
+    @patch.object(proxy.time, "sleep")
+    def test_reload_waits_for_old_workers_to_stop_serving(self, sleep):
+        self.live.side_effect = ["new", "new", "old", "new", "new", "old"] + ["new"] * 5
+        proxy.await_generation(8080, "new")
+        self.assertEqual(self.live.call_count, 11)
+
     @patch.object(proxy, "await_generation")
     @patch.object(proxy, "run")
     def test_rejected_or_failed_activation_keeps_prior_routes(self, run, wait):

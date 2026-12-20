@@ -301,8 +301,12 @@ def live_generation(port):
 def await_generation(port, generation):
     # Sending HUP succeeds even if nginx subsequently rejects the new workers.
     deadline = time.monotonic() + 4
+    # Old and new workers can accept connections concurrently during reload.
+    # Require consecutive matches spanning at least 200 ms.
+    matches = 0
     while time.monotonic() < deadline:
-        if live_generation(port) == generation:
+        matches = matches + 1 if live_generation(port) == generation else 0
+        if matches >= 5:
             return
         time.sleep(0.05)
     raise TimeoutError("nginx did not activate the requested configuration")
