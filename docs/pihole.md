@@ -2,6 +2,8 @@
 
 The `pihole` preset serves DNS on UDP and TCP port 53 and the admin page at port 80 by default. Open `http://<pi-address>/admin/` and use the password you set in the app's `settings.admin_password`. Set a password of at least 12 characters through a [private secret file reference](configuration-directory.md#secret-references-and-seeds). Optional `settings.local_records` entries add LAN DNS names, and `settings.adlists` seeds blocklists on first deployment.
 
+New installations seed the admin password, DNS preferences, forwarding, user records and session timeout into Pi-hole once. Edit them in Pi-hole afterwards. The appliance retains its health record, gateway routing, listener and privacy settings. Existing installations keep their environment overrides and dashboard editor because removing those overrides can reset FTL settings. Setting `settings.seed_preferences` to `false` selects this legacy behaviour for a new deployment.
+
 ## Verify LAN DNS
 
 From a different device on the LAN, replace `192.0.2.10` with the Pi's address and test both transports.

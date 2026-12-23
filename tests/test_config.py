@@ -29,7 +29,8 @@ class ConfigurationTests(unittest.TestCase):
         raw['apps'][0]['settings']['admin_password'] = password
         c = self.parse(raw)
         env = environment(c, c['apps'][0])
-        self.assertEqual(env['FTLCONF_webserver_api_password'], password)
+        self.assertNotIn('FTLCONF_webserver_api_password', env)
+        self.assertEqual(c['apps'][0]['settings']['admin_password'], password)
         self.assertEqual(env['FTLCONF_database_maxDBdays'], '0')
         self.assertEqual(env['FTLCONF_files_database'], '/dev/shm/pihole-FTL.db')
         self.assertEqual(env['FTLCONF_dns_queryLogging'], 'false')
@@ -70,7 +71,7 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_pihole_dns_settings_reach_container(self):
         raw = self.raw
-        raw['apps'][0]['settings'].update(dnssec=True, domain_needed=True,
+        raw['apps'][0]['settings'].update(seed_preferences=False, dnssec=True, domain_needed=True,
                                           cache_optimizer=30, web_session_timeout=900)
         c = self.parse(raw)
         env = environment(c, c['apps'][0])
@@ -97,6 +98,7 @@ class ConfigurationTests(unittest.TestCase):
         settings = self.raw['apps'][0]['settings']
         parsed = self.parse(self.raw)
         self.assertNotIn('FTLCONF_dns_revServers', environment(parsed, parsed['apps'][0]))
+        settings['seed_preferences'] = False
         settings['conditional_forwarding'] = {
             'server': '192.0.2.1', 'domain': 'home.example.net',
             'networks': ['192.0.2.0/24', '198.51.100.0/24'],

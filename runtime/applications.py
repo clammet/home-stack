@@ -179,19 +179,32 @@ def health_port(health):
     return parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
 
 
+def pihole_preferences(settings):
+    dns = {"upstreams": settings["upstream_dns"], "dnssec": settings["dnssec"],
+           "domainNeeded": settings["domain_needed"], "hosts": settings["local_records"]}
+    if forwarding := settings["conditional_forwarding"]:
+        servers = [f"true,{network},{forwarding['server']}" for network in forwarding["networks"]]
+        servers[0] += "," + forwarding["domain"]
+        dns["revServers"] = servers
+    return {"dns": dns, "dns.cache": {"optimizer": settings["cache_optimizer"]},
+            "webserver.session": {"timeout": settings["web_session_timeout"]}}
+
+
 def environment(config, app):
     env = dict(app["environment"], TZ=config["timezone"])
     if app["kind"] == "pihole":
         p = app["settings"]
+        # Old appliances rely on these overrides. Removing them resets FTL settings.
+        if not p.get("seed_preferences"):
+            env["FTLCONF_webserver_api_password"] = p["admin_password"]
+            for section, fields in pihole_preferences(p).items():
+                for key, value in fields.items():
+                    if key == "hosts":
+                        value = ["192.0.2.1 home-stack-health.test", *value]
+                    name = "FTLCONF_" + section.replace(".", "_") + "_" + key
+                    env[name] = ";".join(value) if isinstance(value, list) else str(value).lower()
         env.update({
-            "FTLCONF_webserver_api_password": p["admin_password"],
             "FTLCONF_webserver_port": "80", "FTLCONF_dns_listeningMode": "ALL",
-            "FTLCONF_dns_upstreams": ";".join(p["upstream_dns"]),
-            "FTLCONF_dns_dnssec": str(p["dnssec"]).lower(),
-            "FTLCONF_dns_domainNeeded": str(p["domain_needed"]).lower(),
-            "FTLCONF_dns_cache_optimizer": str(p["cache_optimizer"]),
-            "FTLCONF_webserver_session_timeout": str(p["web_session_timeout"]),
-            "FTLCONF_dns_hosts": ";".join(["192.0.2.1 home-stack-health.test"] + p["local_records"]),
             "FTLCONF_dns_queryLogging": "false", "FTLCONF_misc_privacylevel": "3",
             "FTLCONF_database_maxDBdays": "0", "FTLCONF_database_DBimport": "false",
             "FTLCONF_database_forceDisk": "false", "FTLCONF_files_database": "/dev/shm/pihole-FTL.db",
@@ -200,12 +213,11 @@ def environment(config, app):
             "FTLCONF_ntp_sync_active": "false",
         })
         dnsmasq_lines = ["hostsdir=/run/home-stack-dns"] if "gateway_dns_names" in config else []
-        if forwarding := p.get("conditional_forwarding"):
-            servers = [f"true,{network},{forwarding['server']}" for network in forwarding["networks"]]
-            servers[0] += "," + forwarding["domain"]
-            env["FTLCONF_dns_revServers"] = ";".join(servers)
-            if p["dnssec"] and forwarding.get("unsigned_local_zone", False):
-                dnsmasq_lines.append("trust-anchor=" + forwarding["domain"])
+        if p.get("seed_preferences"):
+            dnsmasq_lines.append("host-record=home-stack-health.test,192.0.2.1")
+        forwarding = p["conditional_forwarding"]
+        if forwarding and p["dnssec"] and forwarding.get("unsigned_local_zone", False):
+            dnsmasq_lines.append("trust-anchor=" + forwarding["domain"])
         if dnsmasq_lines:
             env["FTLCONF_misc_dnsmasq_lines"] = ";".join(dnsmasq_lines)
     if app["kind"] == "immich":

@@ -70,7 +70,7 @@ Select the gear on an application row. The editor offers the fields supported by
 - Include or exclude a container application from scheduled updates. This alone does not restart it.
 - Set, replace or remove custom environment variables on supported containers. Stored values stay on the appliance. Leave a value blank to preserve it, or remove the row to unset it.
 - For ordinary bridge containers, change the data mount, published ports or health probe. Keep the web endpoint fixed when a gateway is configured. Save image changes separately to queue a pull and deployment.
-- Pi-hole exposes upstream DNS servers, DNSSEC, forwarding of single-label queries, the cache optimizer and the web session timeout. Jellyfin accepts existing read-only media directories within configured pools, outside managed application data.
+- Legacy environment-managed Pi-hole installations expose upstream DNS servers, DNSSEC, forwarding of single-label queries, the cache optimizer and the web session timeout. Jellyfin accepts existing read-only media directories within configured pools, outside managed application data.
 
 Changes to the container environment or mounts queue a restart. A manually stopped app stays stopped and picks up the settings on its next start. Run an update check after starting to pull a changed image. If an existing deployment fails the new settings check, the controller attempts to restore the previous settings against the same data. This cannot undo changes the app itself made to its files.
 

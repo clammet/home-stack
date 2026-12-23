@@ -107,6 +107,10 @@ class ServiceStorageTests(unittest.TestCase):
                 self.assertTrue(settings["rpc-authentication-required"])
                 self.assertTrue((downloads / "complete").is_dir())
                 self.assertTrue((downloads / "incomplete").is_dir())
+                with patch.object(controller, "command") as run:
+                    app.start(generation)
+                self.assertEqual(run.call_args.args[-2:], ("--config-dir", "/config"))
+                self.assertNotIn("--download-dir", run.call_args.args)
 
 
 if __name__ == "__main__":

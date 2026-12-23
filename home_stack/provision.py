@@ -77,7 +77,12 @@ install -d -m 0700 "$private" "$client_data" "$thermostat_data"
 """
     if automatic:
         # Use Fleet's own resolver in the host network namespace, as the controller will.
-        script += f"""if [ ! -e "$thermostat_data/config.toml" ]; then
+        script += f"""marker="$STATE_DIRECTORY/.thermostat-{serial}-seeded"
+if [ -e "$marker" ]; then
+    :
+elif [ -e "$thermostat_data/config.toml" ]; then
+    touch "$marker"
+else
     if fleet_ip=$(timeout 30s podman run --rm --network=host --pull=never -i {FLEET_IMAGE} \
         python3 -m fleet.server --config /dev/stdin --resolve-server-ip < "$1"); then
         case "$fleet_ip" in
@@ -87,6 +92,7 @@ install -d -m 0700 "$private" "$client_data" "$thermostat_data"
                 sed 's/^host = "{THERMOSTAT_SERVER_IP}"$/host = "'"$fleet_ip"'"/' \
                     "$(dirname "$0")/pxe-fleet-thermostat.toml" > "$seed_config"
                 mv -T "$seed_config" "$thermostat_data/config.toml"
+                touch "$marker"
                 ;;
         esac
     fi

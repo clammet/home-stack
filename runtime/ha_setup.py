@@ -162,7 +162,7 @@ class Initializer:
         key, domain = item["key"], item["domain"]
         entry_id = self.state["entries"].get(key)
         candidates = [entry for entry in entries if entry["domain"] == domain]
-        if entry_id and any(entry["entry_id"] == entry_id for entry in candidates):
+        if entry_id:  # A user may have deleted it while another step was pending.
             return
         if "match_device" in item:
             matching_ids = {entry for device in devices if device_matches(device, item["match_device"])
@@ -310,7 +310,6 @@ class Initializer:
                 values["floor_id"] = self.state["floors"].get(values["floor_id"])
             if record:
                 ident = record[kind + "_id"]
-                await self.api.ws("config/" + kind + "_registry/update", **{kind + "_id": ident}, **values)
             else:
                 record = await self.api.ws("config/" + kind + "_registry/create", **values)
                 ident = record[kind + "_id"]
@@ -328,7 +327,7 @@ class Initializer:
                 record = next((row for row in devices if device_matches(row, item["match"])), None)
             if not record:
                 continue
-            if self.state["devices"].get(key) == record["id"]:
+            if key in self.state["devices"]:
                 continue
             values = {"device_id": record["id"]}
             if "area" in item:
@@ -346,7 +345,7 @@ class Initializer:
                 continue
             identity = record.get("id", record["platform"] + ":" + record["unique_id"])
             applied = self.state["entities"].get(key)
-            if isinstance(applied, dict) and applied.get("id") == identity:
+            if applied:
                 continue
             target = item["entity_id"]
             if any(row is not record and row["entity_id"] == target for row in entities):

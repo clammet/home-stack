@@ -43,13 +43,14 @@ DEFAULTS = {
 }
 PRESETS = {
     "pihole": {"image": "docker.io/pihole/pihole:latest", "data_path": "/etc/pihole",
-               "settings": {"admin_password": "", "web_port": 80,
+               "settings": {"seed_preferences": True, "admin_password": "", "web_port": 80,
                             "upstream_dns": ["1.1.1.1", "9.9.9.9"], "adlists": None,
                             "local_records": [], "conditional_forwarding": None,
                             "dnssec": False, "domain_needed": False,
                             "cache_optimizer": 3600, "web_session_timeout": 1800}},
     "homeassistant": {"image": "ghcr.io/home-assistant/home-assistant:stable",
-                      "network": "host", "privileged": True, "data_path": "/config"},
+                      "network": "host", "privileged": True, "data_path": "/config",
+                      "settings": {"serial_by_id": []}},
     "mosquitto": {"image": "docker.io/eclipse-mosquitto:2",
                   "data_path": os.path.join(os.sep, "mosquitto"),
                   "settings": {"users": []}},
@@ -348,6 +349,11 @@ def app_config(raw):
     app = merge(base, {k: v for k, v in raw.items() if k not in dynamic}, "apps.")
     app.update(dynamic)
     validate_application(app)
+    if kind == "homeassistant":
+        devices = app["settings"]["serial_by_id"]
+        strings(devices, "homeassistant.serial_by_id")
+        if any(not re.fullmatch(r"[a-zA-Z0-9_+.-]+", name) or name in (".", "..") for name in devices):
+            raise ValueError("serial_by_id must contain device basenames")
     if kind == "jellyfin":
         integer(app["settings"]["web_port"], 1, 65535, "jellyfin.web_port")
     if kind != "container":
@@ -429,6 +435,8 @@ def app_config(raw):
             raise ValueError("OpenCloud initialization uses settings, not partial configuration/data seeds")
     if kind == "pihole":
         p = app["settings"]
+        if type(p["seed_preferences"]) is not bool:
+            raise ValueError("seed_preferences must be boolean")
         if len(line(p["admin_password"], "Pi-hole admin_password")) < 12:
             raise ValueError("Pi-hole admin_password must contain at least 12 characters")
         integer(p["web_port"], 1, 65535, "web_port")

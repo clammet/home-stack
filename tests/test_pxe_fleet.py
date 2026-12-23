@@ -100,6 +100,10 @@ esac
                 self.assertEqual(json.loads(host.removeprefix("host = ")), "192.0.2.10")
                 self.assertEqual(seed.stat().st_mode & 0o777, 0o600)
 
+            seed.unlink()
+            subprocess.run(["sh", script, payload / "fleet.yaml"], env=env, check=True, capture_output=True)
+            self.assertFalse(seed.exists())
+
     def test_rejects_configuration_conflicts_before_installation(self):
         for change, error in (
             ('pxe_fleet.config.server_ip="192.0.2.11"', "must match"),

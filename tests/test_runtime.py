@@ -236,6 +236,15 @@ class DeploymentTests(unittest.TestCase):
         self.sync.start()
         self.addCleanup(self.sync.stop)
 
+    def test_pihole_preferences_only_seed_the_initial_generation(self):
+        self.app.deploy("old")
+        path = self.app.data(self.app.state["active"]) / "pihole.toml"
+        self.assertIn('upstreams = ["1.1.1.1", "9.9.9.9"]', path.read_text())
+        self.assertNotIn("synthetic-test-password", str(runtime.command.call_args_list))
+        path.write_text('[dns]\nupstreams = ["192.0.2.11"]\n')
+        self.app.deploy("new")
+        self.assertEqual((self.app.data(self.app.state["active"]) / "pihole.toml").read_text(), path.read_text())
+
     def test_success_preserves_previous_image_and_data(self):
         self.app.deploy('old')
         old = copy.deepcopy(self.app.state['active'])
@@ -296,6 +305,8 @@ class DeploymentTests(unittest.TestCase):
             app.start(generation)
             self.assertIn(f'{device}:{adapter}:rw', runtime.command.call_args.args)
             info['Mounts'].append({'Source': str(device), 'Destination': str(adapter)})
+            self.assertTrue(app.matches(generation))
+            ha.update(setup=None, settings={"serial_by_id": ["test-radio"]})
             self.assertTrue(app.matches(generation))
 
     def test_failed_migration_restores_previous_data(self):
@@ -511,6 +522,9 @@ class DeploymentTests(unittest.TestCase):
         app = self.config['apps'][1]
         self.config['apps'] = [app]
         app['setup'] = {'entities': [{'entity_id': 'sensor.temperature'}]}
+        managed = runtime.App(self.config, app, self.root)
+        managed.state["setup_pending"] = True
+        managed.save()
         progress = {'status': 'error', 'pending': [], 'errors': ['entity_name_collision:0']}
         result = subprocess.CompletedProcess([], 0, stdout=json.dumps(progress), stderr='private initializer output')
         with patch.object(runtime, 'CONFIG', Path(runtime.__file__).with_name('config.json')), \
@@ -545,6 +559,9 @@ class DeploymentTests(unittest.TestCase):
                 self.assertEqual(saved['maintenance']['reconcile']['failures'], {})
                 self.assertEqual(saved['maintenance']['update'], failure)
                 self.assertNotIn('homeassistant:setup', saved['faults'])
+                initialize.reset_mock()
+                self.assertEqual(runtime.operate(self.config, 'reconcile', self.root), 0)
+                initialize.assert_not_called()
 
     def test_notifications_are_change_only_and_retryable(self):
         status = runtime.Status(self.config, self.root)

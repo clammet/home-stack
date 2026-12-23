@@ -25,13 +25,13 @@ import uuid
 import xml.etree.ElementTree as ET
 
 if __package__:
-    from .applications import environment_files
+    from .applications import environment_files, pihole_preferences
     from .images import (OPENWISP_ROLES, deployment_name, image_references, jellyfin_ports,
                          openwisp_release_version, transmission_ports)
     from .storage import Storage, StorageUnavailable, child_path
     from .web import appliance_ipv4
 else:
-    from applications import environment_files
+    from applications import environment_files, pihole_preferences
     from images import (OPENWISP_ROLES, deployment_name, image_references, jellyfin_ports,
                         openwisp_release_version, transmission_ports)
     from storage import Storage, StorageUnavailable, child_path
@@ -288,10 +288,11 @@ class App:
 
     def serial_mounts(self):
         setup = self.app.get("setup")
-        if self.app["kind"] != "homeassistant" or not setup:
+        if self.app["kind"] != "homeassistant":
             return []
-        names = {values["serial_by_id"] for integration in setup.get("integrations", [])
+        names = {values["serial_by_id"] for integration in (setup or {}).get("integrations", [])
                  for values in integration["steps"].values() if "serial_by_id" in values}
+        names.update(self.app["settings"].get("serial_by_id", []))
         mounts = []
         for name in sorted(names):
             target = SERIAL_BY_ID / name
@@ -349,7 +350,9 @@ class App:
         elif a["kind"] == "transmission":
             ports = transmission_ports(a)
             args.append("--security-opt=no-new-privileges")
-            image_args = ["--download-dir", "/downloads/complete"]
+            # Override the image's default --download-dir argument without
+            # overriding the owner's saved download directory.
+            image_args = ["--config-dir", self.app["data_path"]]
         elif a["kind"] == "jellyfin":
             ports = jellyfin_ports(a)
             args.extend(("--image-volume=ignore", "--security-opt=no-new-privileges",
@@ -419,13 +422,34 @@ class App:
         for reference in dict.fromkeys(image_references(self.app).values()):
             command("podman", "pull", reference)
 
+    def seed_pihole(self, directory, image):
+        settings = self.app["settings"]
+        # FTL reads TOML once, then owns it. Generate the password hash with the
+        # actual image in isolation. No password in argv or the service environment.
+        toml = directory / "pihole.toml"
+        with toml.open("w") as stream:
+            for section, fields in pihole_preferences(settings).items():
+                print(f"[{section}]", file=stream)
+                for key, value in fields.items():
+                    print(f"{key} = {json.dumps(value)}", file=stream)
+        with tempfile.NamedTemporaryFile(mode="w", dir=self.root) as password:
+            password.write("FTLCONF_webserver_api_password=" + settings["admin_password"] + "\n")
+            password.flush()
+            command("podman", "run", "--rm", "--network=none", "--log-driver=none",
+                    "--env-file", password.name, "--volume", f"{directory}:/etc/pihole:Z",
+                    "--entrypoint=sh", image, "-ec",
+                    'pihole-FTL >/dev/null && unset FTLCONF_webserver_api_password && '
+                    'test -n "$(pihole-FTL --config webserver.api.pwhash)"')
+
     def seed(self, directory, image=None):
         if self.app["kind"] == "pihole":
+            if self.app["settings"].get("seed_preferences"):
+                self.seed_pihole(directory, image)
             lists = self.app["settings"]["adlists"]
             if lists is not None:
                 (directory / "adlists.list").write_text("".join(item + "\n" for item in lists))
         elif self.app["kind"] == "homeassistant":
-            (directory / "configuration.yaml").write_text("default_config:\nlogger:\n  default: warning\nautomation: !include automations.yaml\nscript: !include scripts.yaml\nscene: !include scenes.yaml\n")
+            (directory / "configuration.yaml").write_text("default_config:\nautomation: !include automations.yaml\nscript: !include scripts.yaml\nscene: !include scenes.yaml\n")
             for name, content in (("automations.yaml", "[]\n"), ("scripts.yaml", "{}\n"), ("scenes.yaml", "[]\n")):
                 (directory / name).write_text(content)
         elif self.app["kind"] == "mosquitto":
@@ -466,7 +490,9 @@ class App:
                 path.chmod(0o750 if path.is_dir() else 0o640)
 
     def setup(self):
-        if self.app["kind"] != "homeassistant" or not self.app.get("setup"):
+        # Only first deployment opens a setup session. An existing installation
+        # (including one without a checkpoint) never implicitly starts a new one.
+        if not self.state.get("setup_pending") or not self.app.get("setup"):
             return
         # The running HA image supplies aiohttp; no additional host packages.
         try:
@@ -493,6 +519,9 @@ class App:
         if error:
             progress = {"status": "error", "pending": [], "errors": [error]}
         atomic_json(self.root / "setup.json", progress)
+        if progress["status"] == "complete":
+            self.state.pop("setup_pending")
+            self.save()
         if progress["status"] == "error":
             errors = progress["errors"]
             codes = ", ".join(errors[:3])
@@ -559,6 +588,8 @@ class App:
             self.start(candidate)
             if not self.wait_healthy():
                 raise RuntimeError("Candidate failed health probation; restored previous image and data")
+            if not old and self.app.get("setup"):
+                self.state["setup_pending"] = True
             self.state.update(active=candidate, previous=old, pending=None)
             self.save()
         except StorageUnavailable:

@@ -19,6 +19,17 @@ The example configuration enables Pi-hole, Mosquitto, Home Assistant, Immich, an
 | [PXE Fleet](docs/pxe-fleet.md) | Network boot and Pi thermostat provisioning |
 | [Home Stack dashboard](docs/dashboard.md) | Add and configure containers, monitor health, run maintenance, and manage web access |
 
+## Choosing seeds
+
+Seed only what you want on a new installation. Once an app has an accepted data generation, recovery restarts it and updates copy its current data. Editing the original seed does not change a running installation. Restore is a separate future operation.
+
+- Start with the app's own onboarding when possible. For each preference, check that you can change **and delete** it in the app, then restart it. Home Stack does not inspect seed contents for UI compatibility.
+- Keep ports, hardware access, routing and required service settings in the appliance definition. Environment variables and authoritative config files can lock preferences even if you only supply them once.
+- In Home Assistant, use the normal automation, script and scene includes. Create dashboards and helpers through HA. Declare serial adapters in `settings.serial_by_id` independently of any optional onboarding manifest. Finish pairing and late device settings in HA.
+- Use Pi-hole's UI for DNS preferences on new installs. Leave Immich's config file unset for UI control. Keep optional templates outside seed directories, since the entire selected tree is copied.
+
+See [first-install setup](docs/configuration-directory.md) for retry and compatibility details.
+
 ## Install to NVMe
 
 You need a Pi 5 with Network Install available, wired Ethernet, a keyboard and display, and a workstation with Python 3.9 or newer. On macOS, install Lima with `brew install lima`. See the [network install guide](docs/network-install.md#minimal-network-install-with-separate-configuration) for Linux dependencies.

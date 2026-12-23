@@ -130,6 +130,10 @@ class DashboardApplicationTests(unittest.TestCase):
 
     @patch.object(dashboard_ops, "run")
     def test_stopped_app_keeps_its_stop_marker_and_restores_settings_on_failed_start(self, run):
+        self.assertNotIn("dns", dashboard_apps.editable(self.config["apps"][-1]))
+        # Existing installations retain their environment-managed DNS editor.
+        self.config["apps"][-1]["settings"].pop("seed_preferences")
+        self.path.write_text(json.dumps(self.config))
         marker = dashboard_ops.STOPPED_APPS / "dns"
         marker.parent.mkdir()
         marker.touch()

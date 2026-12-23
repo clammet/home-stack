@@ -95,10 +95,14 @@ class InitializerTests(unittest.IsolatedAsyncioTestCase):
         await self.init.integration(spec, [], [])
         self.assertEqual(self.state["entries"]["sensor"], "entry-1")
         self.assertNotIn("sensor", self.state["flows"])
+        before = len(self.api.calls)
+        await self.init.integration(spec, [], [])
+        self.assertEqual(len(self.api.calls), before)
+        spec["key"] = "other"
         self.api.flow = {"type": "form", "step_id": "new_radio_reset_prompt", "flow_id": "flow-2"}
         with self.assertRaisesRegex(SetupError, "unrecognized_integration_step"):
             await self.init.integration(spec, [], [])
-        self.assertEqual(self.state["flows"]["sensor"], "flow-2")
+        self.assertEqual(self.state["flows"]["other"], "flow-2")
 
     async def test_device_identity_wins_over_discovery_order(self):
         self.spec["entities"] = [{"platform": "zha", "unique_id": "hardware-a", "entity_id": "light.example"}]

@@ -44,7 +44,7 @@ class GatewayTests(unittest.TestCase):
             payload = root / "render" / "payload"
             cfg = json.loads((payload / "config.json").read_text())
             self.assertEqual(cfg["gateway_dns_names"], gateway.hostnames(self.settings))
-            self.assertIn("FTLCONF_misc_dnsmasq_lines=hostsdir=/run/home-stack-dns",
+            self.assertIn("FTLCONF_misc_dnsmasq_lines=hostsdir=/run/home-stack-dns;host-record=home-stack-health.test,192.0.2.1",
                           (payload / "dns.env").read_text().splitlines())
             for address in ("192.0.2.1", "192.0.2.17"):
                 with patch.object(controller, "appliance_ipv4", return_value=address):

@@ -77,11 +77,11 @@ Initialization uses the same onboarding/configuration/registry interfaces as HA'
 
 The initializer checkpoints authentication, successful entries, in-progress flows, registry assignments, device settings and automation activation in a private state file inside HA's data generation. This state follows normal application update/rollback copies; it is not exported into the configuration repository.
 
-The normal five-minute reconciliation timer retries unfinished integrations and applies names, areas and initial settings to devices as they appear. To apply them immediately after pairing, run `systemctl start home-stack.service`. Setup can complete before any of those devices appear. The old `required` flags and `automations.requires` list are ignored. `controller.py status` includes sanitized setup progress, pending integration flows and error codes. Initialization errors are durable faults and use the existing notification system.
+Only acceptance of the first generation opens an HA setup session. While it is unfinished the five-minute timer retries it. Successful integrations and registry assignments are skipped even if deleted. Once complete, the controller stops invoking the initializer. Unpaired devices and unavailable settings are skipped at completion. Finish them in HA. Existing installations without an open session stay untouched, including older unfinished setups.
 
-Retries reuse integrations created during onboarding or a previous setup attempt, including radio entries. When initializing a radio for the first time, the initializer submits the network-formation choice from the manifest. Physical device reset and joining remain commissioning tasks.
+Use `"settings": {"serial_by_id": ["SYNTHETIC-USB-IDENTITY"]}` for persistent hardware access without onboarding. Older manifests still supply their serial mounts. A radio formation flow is only appropriate for an intentionally new network. Omit the setup manifest for native onboarding or a manual restore.
 
-YAML remains the source of truth for YAML-defined settings and dashboards, some of which are read-only in HA's visual editor. API-created settings remain native HA settings. After setup completes, the initializer preserves later UI changes.
+File-defined preferences can remain read-only. Choose editable defaults as described in the [seed guide](../README.md#choosing-seeds).
 
 ## Mosquitto preset
 

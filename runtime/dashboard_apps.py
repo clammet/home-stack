@@ -29,7 +29,7 @@ def editable(app):
     keys = {"auto_update"}
     if not app["privileged"] and app["kind"] != "openwisp":
         keys.add("environment")
-    if app["kind"] == "pihole":
+    if app["kind"] == "pihole" and not app["settings"].get("seed_preferences"):
         keys.add("dns")
     if app["kind"] == "jellyfin":
         keys.add("media")
@@ -44,7 +44,7 @@ def describe(app):
                   environment=sorted(app["environment"]), editable=sorted(editable(app)))
     if app["kind"] == "container":
         result.update(health=app["health"], data_path=app["data_path"])
-    if app["kind"] == "pihole":
+    if app["kind"] == "pihole" and not app["settings"].get("seed_preferences"):
         result["dns"] = {k: app["settings"][k] for k in DNS_OPTIONS}
     if app["kind"] == "jellyfin":
         result["media"] = app["settings"]["media"]
