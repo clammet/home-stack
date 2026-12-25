@@ -34,6 +34,17 @@ ExecStart=python3 -B %E/home-stack/controller.py shutdown
 TimeoutStartSec=infinity
 UMask=0077
 """
+USB_UNITS = {
+    f"home-stack-usb-{action}.service": f"""[Unit]
+Description=Home Stack USB mirror {action}
+
+[Service]
+Type=oneshot
+ExecStart=python3 -B %E/home-stack/controller.py usb-{action}
+TimeoutStartSec=infinity
+UMask=0077
+""" for action in ("scrub", "eject")
+}
 STORAGE_HEALTH_MODULE = "storage_health.py"
 STORAGE_HEALTH_DROP_IN = "home-stack-dashboard.service.d/80-storage-health.conf"
 STORAGE_HEALTH_UNITS = {
@@ -161,6 +172,7 @@ def make_bundle(tag, output):
     files[f"units/{UPDATE_UNIT}"] = UPDATE_SERVICE.encode()
     files[f"units/{POWEROFF_UNIT}"] = POWEROFF_SERVICE.encode()
     files.update({f"units/{name}": unit.encode() for name, unit in STORAGE_HEALTH_UNITS.items()})
+    files.update({f"units/{name}": unit.encode() for name, unit in USB_UNITS.items()})
     files[BLUETOOTH_UNIT] = BLUETOOTH_ORDERING.encode()
     files[f"units/{FLEET_UPDATE_UNIT}"] = FLEET_UPDATE_SERVICE.encode()
     for variant in ("default", "gateway"):
@@ -215,10 +227,11 @@ def read_bundle(bundle, tag, digest):
     with_poweroff = latest | {f"units/{POWEROFF_UNIT}"}
     with_storage_health = with_poweroff | {f"runtime/{STORAGE_HEALTH_MODULE}"} | {
         f"units/{name}" for name in STORAGE_HEALTH_UNITS}
-    manifests = (with_storage_health, with_poweroff, latest, bluetooth, updatable,
+    with_usb_eject = with_storage_health | {f"units/{name}" for name in USB_UNITS}
+    manifests = (with_usb_eject, with_storage_health, with_poweroff, latest, bluetooth, updatable,
                  updatable - additions, current - additions, expected - additions)
     files = archive_files(bundle, digest)
-    for name in files.keys() - with_storage_health:
+    for name in files.keys() - with_usb_eject:
         raise ValueError(f"Unexpected runtime archive entry {name!r}")
     if files.keys() not in manifests or json.loads(files["release.json"]) != {"format": 1, "tag": tag}:
         raise ValueError("Runtime archive is incomplete or has an unsupported release manifest")
@@ -318,6 +331,11 @@ def install_bundle(bundle, tag, digest, root):
         replace_file(root / "etc/systemd/system" / UPDATE_UNIT, files[f"units/{UPDATE_UNIT}"], 0o644)
     if settings is not None and f"units/{POWEROFF_UNIT}" in files:
         replace_file(root / "etc/systemd/system" / POWEROFF_UNIT, files[f"units/{POWEROFF_UNIT}"], 0o644)
+    if config.get("storage", {}).get("usb_uuid"):
+        for name in USB_UNITS:
+            entry = f"units/{name}"
+            if entry in files:
+                replace_file(root / "etc/systemd/system" / name, files[entry], 0o644)
     if settings is not None:
         for name in STORAGE_HEALTH_UNITS:
             entry = f"units/{name}"

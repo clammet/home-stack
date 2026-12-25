@@ -19,7 +19,7 @@ class RuntimeBundleTests(unittest.TestCase):
             work = Path(directory).resolve()
             root = work / "snapshot"
             private = {
-                runtime_bundle.CONFIG: b'{"apps":[{"kind":"jellyfin","enabled":true}],"gateway_hosts":{}}\n',
+                runtime_bundle.CONFIG: b'{"apps":[{"kind":"jellyfin","enabled":true}],"gateway_hosts":{},"storage":{"usb_uuid":"mirror"}}\n',
                 runtime_bundle.SETTINGS: b'{"proxy":{"hosts":{}},"auth":{"credential":"existing-owner"}}\n',
                 Path("etc/home-stack/jellyfin.env"): b"PRIVATE=existing-value\n",
                 Path("etc/home-stack-dashboard/tls-key.pem"): b"private TLS key",
@@ -50,7 +50,7 @@ class RuntimeBundleTests(unittest.TestCase):
             self.assertEqual((root / "etc/systemd/system" / runtime_bundle.POWEROFF_UNIT).read_text(),
                              runtime_bundle.POWEROFF_SERVICE)
             self.assertTrue((root / "etc/home-stack" / runtime_bundle.STORAGE_HEALTH_MODULE).is_file())
-            for name, unit in runtime_bundle.STORAGE_HEALTH_UNITS.items():
+            for name, unit in (runtime_bundle.STORAGE_HEALTH_UNITS | runtime_bundle.USB_UNITS).items():
                 self.assertEqual((root / "etc/systemd/system" / name).read_text(), unit)
             self.assertEqual((root / "etc/home-stack/jellyfin/ffmpeg").stat().st_mode & 0o777, 0o755)
             service = (root / "etc/systemd/system/home-stack-update@.service").read_text()

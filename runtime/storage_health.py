@@ -10,10 +10,10 @@ import time
 
 if __package__:
     from .controller import atomic_json
-    from .storage import MirrorDegraded, Storage, StorageUnavailable, jms56x_probes
+    from .storage import MirrorDegraded, Storage, StorageUnavailable, ejected_disks, jms56x_probes, usb_access
 else:
     from controller import atomic_json
-    from storage import MirrorDegraded, Storage, StorageUnavailable, jms56x_probes
+    from storage import MirrorDegraded, Storage, StorageUnavailable, ejected_disks, jms56x_probes, usb_access
 
 REPORT = Path(os.sep, "run", "home-stack-storage-health.json")
 SYS_BLOCK = Path(os.sep, "sys", "block")
@@ -36,6 +36,8 @@ def command(*args, timeout=5):
 def read_report():
     try:
         report = json.loads(REPORT.read_text())
+        if report.get("usb_ejected", False) != bool(ejected_disks()):
+            return {"pending": True}
         report["stale"] = time.monotonic() - report.pop("sampled_at") > MAX_AGE
         return report
     except FileNotFoundError:
@@ -100,7 +102,7 @@ def smart_probe(device, *, slot=None, resolved=None):
         return dict(row, status="unavailable", issues=["Could not read SMART data from this device."])
 
 
-def smart_devices(settings):
+def smart_devices(settings, excluded=()):
     try:
         configured = jms56x_probes(settings.get("smart_jms56x", []))
     except ValueError as error:
@@ -123,6 +125,8 @@ def smart_devices(settings):
             resolved = device.resolve(strict=True)
         except (OSError, RuntimeError):
             resolved = None
+        if excluded and (resolved is None or resolved.name in excluded):
+            continue
         if disks.get(resolved) != "usb":
             resolved = None
         if resolved is not None and (resolved, slot) in probed:
@@ -132,7 +136,7 @@ def smart_devices(settings):
             probed.add((resolved, slot))
 
     overridden = {device for device, _ in probed}
-    drives = [smart_probe(device) for device in disks if device not in overridden]
+    drives = [smart_probe(device) for device in disks if device not in overridden and device.name not in excluded]
     # Run each slot sequentially, including slots reached through the same device node.
     drives.extend(smart_probe(device, slot=slot, resolved=resolved) for device, slot, resolved in bridge_devices)
     return {"drives": drives}
@@ -222,12 +226,14 @@ def md_array(path):
 
 def collect(settings):
     sampled_at = time.monotonic()
-    arrays = [usb_mirror(settings)] if settings.get("usb_uuid") else []
+    excluded = ejected_disks()
+    arrays = [usb_mirror(settings)] if settings.get("usb_uuid") and not excluded else []
     arrays.extend(md_array(path) for path in sorted(SYS_BLOCK.glob("*/md")))
     return {"sampled_at": sampled_at, "checked_at": int(time.time()), "arrays": arrays,
-            **smart_devices(settings)}
+            "usb_ejected": bool(excluded), **smart_devices(settings, excluded)}
 
 
 if __name__ == "__main__":
     config = json.loads(Path(sys.argv[1]).read_text())
-    atomic_json(REPORT, collect(config.get("storage", {})))
+    with usb_access():
+        atomic_json(REPORT, collect(config.get("storage", {})))

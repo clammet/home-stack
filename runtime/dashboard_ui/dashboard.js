@@ -126,7 +126,8 @@ function metrics(ctx, list) {
     metric("Uptime", seconds != null ? uptime(seconds) : null, today && "Since " + today, "clock-3", "amber"));
 }
 
-function storage(status) {
+function storage(ctx) {
+  const {status} = ctx;
   const disks = status.resources.disks;
   const items = ["system", ...status.pools].map(name => {
     const disk = disks[name];
@@ -134,7 +135,8 @@ function storage(status) {
     const label = {system: "System disk", nvme: "NVMe bulk", usb: "USB mirror"}[name];
     const usage = percent(disk);
     return div("disk", div("between", div("inline", icon(name === "system" ? "hard-drive" : "database", 16),
-      el("strong", "", label)), disk && el("span", "", usage + "%")),
+      el("strong", "", label)), div("inline", disk && el("span", "", usage + "%"),
+        name === "usb" && status.actions["usb-eject"] && !status.report?.usb_state && jobButton(ctx, "usb-eject", true))),
     disk ? [el("progress", {max: disk.total, value: disk.used, class: usage >= 90 ? "high" : "", "aria-label": label}),
       hint(bytes(disk.used) + " used of " + bytes(disk.total)), state && state !== "mounted" && hint(state)] :
       hint(state && state !== "mounted" ? state : "Capacity unavailable"));
@@ -175,7 +177,8 @@ function storageHealth(status, detailed = false) {
       ].filter(Boolean))),
       !drives.length && !health.error && hint("No SMART disks detected."),
       arrays.map(array => row(array, array.name, [array.level, array.detail, array.scrub && `Scrub ${array.scrub}`].filter(Boolean))),
-      !arrays.length && detailed && hint("No Home Stack USB mirror or Linux MD array detected."),
+      health.usb_ejected && hint("USB mirror checks are paused until reconnection."),
+      !health.usb_ejected && !arrays.length && detailed && hint("No Home Stack USB mirror or Linux MD array detected."),
       detailed && hint("Checked " + date(health.checked_at)),
     ]);
 }
@@ -192,6 +195,7 @@ function storageProblems(status) {
 function recordedFaults(status) {
   const items = Object.entries(status.report?.faults || {});
   for (const [pool, state] of Object.entries(status.report?.storage || {})) {
+    if (pool === "usb" && ["ejected", "disconnected", "reconnecting"].includes(status.report.usb_state)) continue;
     if (state !== "mounted" && !items.some(([name]) => name === "storage:" + pool)) items.push(["storage:" + pool, state]);
   }
   return items;
@@ -227,6 +231,7 @@ const jobs = {
   reconcile: ["Reconcile apps", "Restore unhealthy applications and retry missed notifications.", "refresh-cw"],
   update: ["Update containers", "Pull and deploy changes for apps with automatic updates enabled.", "boxes"],
   "os-update": ["Update MicroOS", "Apply host updates. The appliance may reboot.", "server"],
+  "usb-eject": ["Eject USB mirror", "Stop apps that use the mirror and unmount both disks. Wait for confirmation before unplugging.", "hard-drive"],
   "usb-scrub": ["Scrub USB mirror", "Check both members of the mirror for data errors.", "database"],
   poweroff: ["Appliance shutdown"],
 };
@@ -249,9 +254,49 @@ function unitOutcome(state) {
   ].filter(Boolean).join(" · ");
 }
 
+function jobButton(ctx, key, compact = false) {
+  const {units, actions, report} = ctx.status;
+  const [title, description] = jobs[key];
+  const eject = key === "usb-eject";
+  const unit = units[actions[key]];
+  const usbBusy = ["usb-scrub", "usb-eject"].some(id => busy(units[actions[id]]));
+  const disabled = unit?.LoadState !== "loaded" || busy(unit) || maintenanceRunning(unit) ||
+    shutdownActive(ctx.poweroff?.phase) || (key.startsWith("usb-") && (usbBusy || !!report?.usb_state)) ||
+    (eject && (!!ctx.error || !report?.mounted?.usb));
+  return btn(eject ? "Eject" : "Run", eject ? null : "play", async event => {
+    const button = event.currentTarget;
+    const apps = eject ? Object.keys(report.apps).filter(name => report.apps[name].uses_usb && !report.apps[name].stopped) : [];
+    const message = apps.length ? "Home Stack will pause " + apps.join(", ") +
+      " and unmount the mirror. Wait for confirmation before unplugging both disks." : description;
+    if (!await confirmAction(title + "?", message, eject ? "Eject" : "Run now")) return;
+    button.disabled = true;
+    try {
+      await api("action", {name: key});
+      notify(title + " queued.");
+      ctx.refresh();
+    } catch (error) { notify(error.message, true); }
+    finally { button.disabled = false; }
+  }, compact ? "quiet" : "", {disabled, "aria-label": title});
+}
+
+function usbNotice(ctx) {
+  const {actions, units, report} = ctx.status;
+  const job = units[actions["usb-eject"]];
+  const state = report?.usb_state;
+  if (busy(job) || maintenanceRunning(job)) return alert("Ejecting USB mirror. Keep both disks connected.", "info");
+  if (job?.ActiveState === "failed") return alert(div("inline wrap", "Eject failed. Do not unplug the USB mirror.",
+    el("a", {href: jobDiagnosticLink("usb-eject")}, "View journal")));
+  if (!state || ctx.error || shutdownActive(ctx.poweroff?.phase)) return null;
+  if (state === "in-use") return alert(report.storage.usb);
+  if (state === "ejected") return alert("USB mirror unmounted. Safe to unplug both disks.", "info");
+  if (state === "disconnected") return alert("USB mirror disconnected. Apps will resume when both disks return.", "info");
+  return alert(div("inline wrap", "USB detected. The next recovery run will check the mirror.",
+    el("a", {href: "#maintenance"}, "Open Maintenance")), "info");
+}
+
 function maintenanceNotice(status) {
   const running = Object.entries(status.actions)
-    .filter(([, unit]) => maintenanceRunning(status.units[unit]))
+    .filter(([key, unit]) => key !== "usb-eject" && maintenanceRunning(status.units[unit]))
     .map(([key]) => jobs[key][0]);
   if (!running.length) return null;
   return alert(div("inline wrap", "Running " + running.join(", ") + ".",
@@ -373,17 +418,7 @@ function maintenance(ctx) {
     const [label, tone] = jobStatus(state);
     return div("row", div("inline", div("app-icon blue", icon(glyph)), div("", el("strong", "", title), hint(description))),
       div("actions", el("a", {href: jobDiagnosticLink(key), "aria-label": title + " diagnostics · " + label}, badge(label, tone)),
-        btn("Run", "play", async event => {
-          const button = event.currentTarget;
-          if (!await confirmAction(title + "?", description, "Run now")) return;
-          button.disabled = true;
-          try {
-            await api("action", {name: key});
-            notify(title + " queued.");
-            ctx.refresh();
-          } catch (error) { notify(error.message, true); }
-          finally { button.disabled = false; }
-        }, "", {disabled: label === "Running" || label === "Queued" || label === "Unavailable", "aria-label": title})));
+        jobButton(ctx, key)));
   }))));
 }
 
@@ -526,7 +561,7 @@ function render(ctx) {
     allHealthy ? badge("All systems operational", "good") : null;
   const top = div("page-title", div("inline wrap", heading, page === "overview" && indicator),
     ["overview", "applications"].includes(page) && add);
-  const notices = [poweroffNotice(ctx, list), ctx.error && !shuttingDown && alert(ctx.error), maintenanceNotice(status),
+  const notices = [poweroffNotice(ctx, list), usbNotice(ctx), ctx.error && !shuttingDown && alert(ctx.error), maintenanceNotice(status),
     status.message && alert(status.message, "info"),
     ["overview", "applications"].includes(page) && problems].filter(Boolean);
   if (page === "diagnostics" && ctx.updateDiagnostic) {
@@ -542,7 +577,7 @@ function render(ctx) {
     case "overview":
       items.push(metrics(ctx, list), div("overview-grid",
         card("Applications", appTable(ctx, list), el("a", {href: "#applications"}, "Manage", icon("arrow-right", 15))),
-        div("stack rail", storage(status),
+        div("stack rail", storage(ctx),
           card("Drive and RAID health", div("pad", storageHealth(status)),
             el("a", {href: "#diagnostics/host", "aria-label": "Drive and RAID details"}, icon("arrow-up-right"))),
           activity(ctx))));

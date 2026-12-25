@@ -61,6 +61,7 @@ export function applications(ctx) {
     const [state, tone] = stopping ? ["Stopping", "info"] :
       pending ? [pending === "update" ? "Updating" : "Working", "info"] :
       failed ? ["Action failed", "bad"] : stopped ? ["Stopped", ""] :
+      report?.usb_paused ? ["Waiting for USB", "info"] :
       healthy ? ["Healthy", "good"] : healthy === false && report ?
         [report.active ? "Unhealthy" : "Undeployed", "bad"] : ["Unknown", ""];
     const href = isFleet ? (session.fleet_dashboard && healthy ? "/fleet/" : null) :
@@ -111,6 +112,7 @@ function controls(ctx, app, full = false, close) {
   const group = div("controls", actions.map(action => {
     const available = ctx.status.units[app.units[action]]?.LoadState === "loaded";
     const reason = shutdownActive(ctx.poweroff?.phase) ? "The appliance is shutting down" :
+      app.report?.usb_paused && action !== "stop" ? "Reconnect the USB mirror first" :
       action === "update" && app.isFleet && !app.units.update ? "Fleet uses a local image" :
       !available ? "Service unavailable" : app.pending ? "An action is running" :
       action === "update" && (app.stopped || (app.isFleet && !app.healthy)) ? "Start the application first" :

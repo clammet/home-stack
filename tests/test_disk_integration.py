@@ -13,7 +13,8 @@ from contextlib import ExitStack
 from unittest.mock import patch
 
 from home_stack.build import assemble, loop_device, mounted, run, seed_size_mib, MIB
-from runtime.storage import Storage
+from runtime import controller
+from runtime.storage import Storage, mount_unit
 
 
 @unittest.skipUnless(sys.platform == 'linux' and os.geteuid() == 0 and os.getenv('HOME_STACK_DISK_TESTS') == '1', 'requires opt-in Linux root filesystem tests')
@@ -91,7 +92,7 @@ class DiskIntegrationTests(unittest.TestCase):
             with self.subTest(label=label):
                 self.exercise(label, bulk_mib=512)
 
-    def test_btrfs_usb_mirror_passes_host_validation(self):
+    def test_btrfs_usb_mirror_eject_and_reconnect(self):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             work = Path(tmp)
             devices = []
@@ -103,7 +104,37 @@ class DiskIntegrationTests(unittest.TestCase):
             run('mkfs.btrfs', '-q', '-d', 'raid1', '-m', 'raid1', *devices)
             fs_uuid = run('blkid', '-s', 'UUID', '-o', 'value', devices[0])
             run('btrfs', 'device', 'scan', *devices)
-            stack.enter_context(mounted(devices[0], work / 'usb', 'rw'))
-            with patch('runtime.storage.POOL_ROOT', work):
-                storage = Storage({'usb_uuid': fs_uuid}, lambda *args, **kwargs: run(*args))
-                storage.prepare('usb', start=False)
+            target = work / 'usb'
+            target.mkdir()
+            marker = work / 'ejected.json'
+            with patch('runtime.storage.POOL_ROOT', work), patch('runtime.storage.USB_LOCK', work / 'usb.lock'), \
+                    patch('runtime.storage.USB_EJECTED', marker), patch.object(controller, 'USB_EJECTED', marker):
+                storage = Storage({'usb_uuid': fs_uuid}, controller.command)
+                run('mount', devices[0], target)
+                try:
+                    storage.prepare('usb', start=False)
+                    (target / 'sample').write_text('before eject')
+                    controller.eject_usb(storage, [])
+                    self.assertEqual(storage.usb_state(), 'ejected')
+                    self.assertFalse(target.is_mount())
+                    stack.close()
+                    for n in range(2):
+                        stack.enter_context(loop_device(work / f'usb{n}.img'))
+                    self.assertEqual(storage.usb_state(), 'reconnecting')
+
+                    # Substitute only the appliance's mount unit. Use the real UUID and Btrfs checks.
+                    def command(*args, **kwargs):
+                        if args[0] == 'systemctl':
+                            self.assertEqual(args, ('systemctl', 'start', mount_unit('usb')))
+                            return run('mount', '-U', fs_uuid, target)
+                        return run(*args)
+
+                    config = {'apps': [], 'storage': {'usb_uuid': fs_uuid}, 'hostname': 'test',
+                              'notifications': {'webhook_url': None}}
+                    with patch.object(controller, 'command', command):
+                        self.assertEqual(controller.operate(config, 'reconcile', work), 0)
+                    self.assertFalse(marker.exists())
+                    self.assertEqual((target / 'sample').read_text(), 'before eject')
+                finally:
+                    if target.is_mount():
+                        run('umount', target)

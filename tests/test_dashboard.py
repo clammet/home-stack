@@ -184,10 +184,24 @@ class DashboardOperationTests(unittest.TestCase):
         self.assertEqual(dispatch("action:sshd.service", config, False)[0], 404)
         self.assertEqual(dispatch("action:update --now", config, False)[0], 404)
         self.assertEqual(dispatch("action:usb-scrub", config, False)[0], 404)
+        self.assertEqual(dispatch("action:usb-eject", config, False)[0], 404)
         run.assert_not_called()
         self.assertEqual(dispatch("action:update", config, False)[0], 202)
         run.assert_called_once_with("systemctl", "--no-ask-password", "--no-block", "start", "--",
                                     "home-stack-update.service")
+
+    @patch("runtime.dashboard_ops.units_status")
+    @patch("runtime.dashboard_ops.run")
+    def test_usb_eject_queues_only_when_scrub_is_idle(self, run, states):
+        config = {"storage": {"usb_uuid": "mirror"}, "apps": []}
+        states.return_value = {"home-stack-usb-scrub.service": {"ActiveState": "activating"}}
+        self.assertEqual(dispatch("action:usb-eject", config, False)[0], 409)
+        run.assert_not_called()
+        states.return_value = {}
+        run.return_value = subprocess.CompletedProcess([], 0)
+        self.assertEqual(dispatch("action:usb-eject", config, False)[0], 202)
+        run.assert_called_once_with("systemctl", "--no-ask-password", "--no-block", "start", "--",
+                                    "home-stack-usb-eject.service")
 
     @patch("runtime.dashboard_ops.run")
     def test_job_diagnostics_read_only_the_configured_units(self, run):

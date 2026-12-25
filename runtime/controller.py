@@ -28,13 +28,13 @@ if __package__:
     from .applications import environment_files, pihole_preferences
     from .images import (OPENWISP_ROLES, deployment_name, image_references, jellyfin_ports,
                          openwisp_release_version, transmission_ports)
-    from .storage import Storage, StorageUnavailable, child_path
+    from .storage import Storage, StorageUnavailable, USB_EJECTED, child_path, usb_access
     from .web import appliance_ipv4
 else:
     from applications import environment_files, pihole_preferences
     from images import (OPENWISP_ROLES, deployment_name, image_references, jellyfin_ports,
                         openwisp_release_version, transmission_ports)
-    from storage import Storage, StorageUnavailable, child_path
+    from storage import Storage, StorageUnavailable, USB_EJECTED, child_path, usb_access
     from web import appliance_ipv4
 
 ROOT = Path("/var/lib/home-stack")
@@ -1371,6 +1371,15 @@ def report_status(config, root, stopped_dir, *, stream=False):
     report = {"faults": state["faults"], "activity": state.get("activity", []),
               "maintenance": state.get("maintenance", {}), "fleet_last_update": state.get("updates", {}).get("pxe-fleet.service"),
               "storage": {}, "mounted": {}, "apps": {}}
+    usb = storage.usb_state()
+    if usb:
+        report["usb_state"] = usb
+        report["storage"]["usb"] = {"ejected": "Unmounted", "disconnected": "Disconnected",
+                                      "reconnecting": "Waiting for recovery"}[usb]
+        report["mounted"]["usb"] = False
+        if storage.usb_mounted():
+            report["usb_state"] = "in-use"
+            report["storage"]["usb"] = "USB mirror is still in use. Do not disconnect."
     shutdown = read_poweroff()
     apps = {}
     for spec in config["apps"]:
@@ -1384,7 +1393,11 @@ def report_status(config, root, stopped_dir, *, stream=False):
             app = app_instance(config, spec, root, storage, read_only=True)
             entry.update({key: app.state[key] for key in ("active", "pending", "previous")},
                          settings_pending=app.settings_pending(), setup=app.setup_status())
-            if not stopped and not (shutdown["phase"] == "stopping" and shutdown["apps"].get(name) == "stopping"):
+            if "usb" in storage.identities and "usb" in app.storage_pools():
+                entry["uses_usb"] = True
+            if usb and entry.get("uses_usb"):
+                entry.update(healthy=False, usb_paused=True)
+            elif not stopped and not (shutdown["phase"] == "stopping" and shutdown["apps"].get(name) == "stopping"):
                 apps[name] = app
         except (OSError, ValueError, KeyError):
             report["faults"][name + ":status"] = "Could not read application state"
@@ -1420,8 +1433,9 @@ def report_status(config, root, stopped_dir, *, stream=False):
     if stream:
         print(json.dumps(report), flush=True)
     with ThreadPoolExecutor(max_workers=8) as workers:
-        tasks = {workers.submit(mounted, pool): ("mounted", pool) for pool in storage.identities}
-        tasks.update({workers.submit(pool_status, pool): ("storage", pool) for pool in storage.identities})
+        pools = [pool for pool in storage.identities if not (usb and pool == "usb")]
+        tasks = {workers.submit(mounted, pool): ("mounted", pool) for pool in pools}
+        tasks.update({workers.submit(pool_status, pool): ("storage", pool) for pool in pools})
         tasks.update({workers.submit(probe, app): ("apps", name) for name, app in apps.items()})
         for task in as_completed(tasks):
             section, key = tasks[task]
@@ -1429,7 +1443,8 @@ def report_status(config, root, stopped_dir, *, stream=False):
             publish(section, key, {**report[section][key], **value} if section == "apps" else value)
     if not stream:
         print(json.dumps(report, indent=2))
-    return int(bool(report["faults"] or any(state != "mounted" for state in report["storage"].values())
+    return int(bool(report["faults"] or report.get("usb_state") == "in-use"
+                    or any(report["storage"][pool] != "mounted" for pool in pools)
                     or any(app.get("storage_error") for app in report["apps"].values())))
 
 
@@ -1497,6 +1512,35 @@ def shutdown(config, root=ROOT, *, action=None, state_path=None, stopped_dir=STO
     return 1
 
 
+def eject_usb(storage, apps):
+    with usb_access(eject=True):
+        root = storage.path("usb")
+        disks = storage.usb_disks()
+        for app in apps:
+            if "usb" in app.storage_pools():
+                print(f"Stopping {app.app['name']}", flush=True)
+                app.stop()
+        # Recheck identity after waiting for writers. A normal unmount must
+        # succeed, and no bind mount may keep the filesystem alive.
+        storage.path("usb")
+        command("sync", "-f", str(root))
+        command("umount", str(root))
+        if storage.usb_mounted():
+            raise StorageUnavailable("Another mount still holds the USB mirror")
+        atomic_json(USB_EJECTED, disks)
+
+
+def scrub_usb(config):
+    storage = Storage(config["storage"], command)
+    with usb_access():
+        if storage.usb_state():
+            print("Skipping scrub while the USB mirror is ejected.")
+            return
+        storage.prepare("usb", start=True)
+        # Preserve scrub details in the systemd journal.
+        subprocess.run(["btrfs", "scrub", "start", "-B", str(storage.path("usb"))], check=True)
+
+
 def operate(config, action, root=ROOT, *, app_name=None, stopped_dir=STOPPED_APPS):
     if action == "status":
         return report_status(config, root, stopped_dir)
@@ -1509,7 +1553,23 @@ def operate(config, action, root=ROOT, *, app_name=None, stopped_dir=STOPPED_APP
     # Start DNS first and refresh Jellyfin after Transmission commits its generation.
     apps.sort(key=lambda app: (app.app["kind"] != "pihole",
                                isinstance(app, JellyfinApp) and bool(app.app["settings"].get("transmission"))),
-              reverse=action == "stop")
+              reverse=action in ("stop", "usb-eject"))
+    if action == "usb-eject":
+        try:
+            eject_usb(storage, apps)
+        except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+            print(f"USB eject failed. Do not disconnect. {error}", file=sys.stderr)
+            return 1
+        return 0
+    usb = storage.usb_state()
+    if usb == "reconnecting" and app_name is None and action in ("reconcile", "update"):
+        USB_EJECTED.unlink()
+        usb = None
+    if usb and action != "stop":
+        apps = [app for app in apps if "usb" not in app.storage_pools()]
+        if app_name is not None and not apps:
+            print("Reconnect the USB mirror first.", file=sys.stderr)
+            return 1
     status = Status(config, root)
     failures = {}
 
@@ -1541,7 +1601,7 @@ def operate(config, action, root=ROOT, *, app_name=None, stopped_dir=STOPPED_APP
         except OSError:
             record_failure("gateway:dns", "Unable to update Pi-hole's gateway host records")
     for pool in (() if action == "stop" else storage.identities):
-        if app_name is not None and pool not in apps[0].storage_pools():
+        if (usb and pool == "usb") or (app_name is not None and pool not in apps[0].storage_pools()):
             continue
         try:
             storage.prepare(pool, start=manage)
@@ -1647,7 +1707,7 @@ def operate(config, action, root=ROOT, *, app_name=None, stopped_dir=STOPPED_APP
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("reconcile", "update", "check", "status", "os-update", "poweroff", "shutdown",
-                                           *APP_CONTROL_ACTIONS))
+                                           "usb-eject", "usb-scrub", *APP_CONTROL_ACTIONS))
     parser.add_argument("--app", help="Target one enabled application for a lifecycle action or manual update")
     parser.add_argument("--no-wait", action="store_true", help=argparse.SUPPRESS)  # Compatibility with older dashboard releases.
     parser.add_argument("--stream", action="store_true", help="Emit status as individual readings are ready")
@@ -1661,6 +1721,9 @@ def main():
     os.umask(0o077)
     if args.action == "status":
         raise SystemExit(report_status(json.loads(CONFIG.read_text()), ROOT, STOPPED_APPS, stream=args.stream))
+    if args.action == "usb-scrub":
+        scrub_usb(json.loads(CONFIG.read_text()))
+        return
     # OS and container maintenance share this lock, including health-checker.
     with MAINTENANCE_LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)

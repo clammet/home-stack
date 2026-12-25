@@ -14,6 +14,16 @@ Home Assistant setup details show the failing steps and the requested entity ID 
 
 Diagnostics also runs fixed checks for the host and disks, containers, networking, timers, and the maintenance journal. Job journals and each application's **Journal** tab use the current boot. The appliance logging policy controls which entries are retained. Recent activity stores the last 24 controller actions and image update results.
 
+## Eject and reconnect the USB mirror
+
+In **Overview → Storage**, select **Eject** beside **USB mirror** and confirm the list of affected apps. You can also use **Maintenance → Eject USB mirror**. Home Stack stops those apps, flushes writes and unmounts the filesystem. Other apps keep running.
+
+**Wait for “Safe to unplug both disks” before disconnecting the enclosure.** If eject fails, leave both disks connected and open **View journal**. Let any running scrub or SMART check finish, close other users of the mirror and retry. A failed eject may leave some apps stopped until the next recovery run.
+
+The mirror stays unmounted while the same disks remain attached. Disconnect and reconnect the whole enclosure. The five-minute recovery job checks the configured filesystem UUID, both members and the Btrfs RAID1 data and metadata profiles before resuming dependent apps. Select **Maintenance → Reconcile apps** to check sooner. Apps you stopped manually stay stopped. SMART checks and monthly scrubs resume on their normal schedules.
+
+Eject applies to the configured USB mirror for the current boot. A reboot restores normal automatic mounting. It does not power down the enclosure or eject other filesystems.
+
 ## Drive and RAID health
 
 **Overview → Drive and RAID health** shows each drive's SMART status and temperature when available. **Diagnostics → Host and disks** also shows device paths, serial numbers and the time of the last reading. Storage warnings and failures appear under **Diagnostics → Problems**. The background check runs after boot and five minutes after each completed check. **Refresh status** shows the latest completed check.

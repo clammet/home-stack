@@ -14,20 +14,21 @@ if __package__:
     from .controller import (APP_CONTROL_ACTIONS, CONFIG, MAINTENANCE_LOCK, POWEROFF_ACTIVE, POWEROFF_STATE,
                              POWEROFF_UNIT, ROOT, STOPPED_APPS, atomic_json, read_poweroff)
     from .fleet_update import UNIT as FLEET_UNIT, UPDATE_UNIT as FLEET_UPDATE_UNIT, image_source as fleet_image_source
-    from .storage import POOL_ROOT, StorageUnavailable, child_path
+    from .storage import POOL_ROOT, StorageUnavailable, child_path, ejected_disks
     from .web import appliance_ipv4, web_endpoints
 else:
     import dashboard_apps, runtime_update, storage_health
     from controller import (APP_CONTROL_ACTIONS, CONFIG, MAINTENANCE_LOCK, POWEROFF_ACTIVE, POWEROFF_STATE,
                             POWEROFF_UNIT, ROOT, STOPPED_APPS, atomic_json, read_poweroff)
     from fleet_update import UNIT as FLEET_UNIT, UPDATE_UNIT as FLEET_UPDATE_UNIT, image_source as fleet_image_source
-    from storage import POOL_ROOT, StorageUnavailable, child_path
+    from storage import POOL_ROOT, StorageUnavailable, child_path, ejected_disks
     from web import appliance_ipv4, web_endpoints
 
 MAINTENANCE = {
     "reconcile": "home-stack.service",
     "update": "home-stack-update.service",
     "os-update": "home-stack-os-update.service",
+    "usb-eject": "home-stack-usb-eject.service",
     "usb-scrub": "home-stack-usb-scrub.service",
 }
 WEB_PATHS = {"pihole": "/admin/", "openwisp": "/admin/", "transmission": "/transmission/web/"}
@@ -383,7 +384,7 @@ def dispatch(request, config, fleet, settings=None):
         return operation(request, settings, config["apps"])
     actions = dict(MAINTENANCE)
     if not config["storage"].get("usb_uuid"):
-        del actions["usb-scrub"]
+        del actions["usb-scrub"], actions["usb-eject"]
     app_updates = {app["name"]: f"home-stack-update@{app['name']}.service"
                    for app in config["apps"] if app["enabled"]}
     app_controls = {name: {verb: f"home-stack-app-{verb}@{name}.service" for verb in APP_CONTROL_ACTIONS}
@@ -417,6 +418,12 @@ def dispatch(request, config, fleet, settings=None):
     else:
         unit = {"action": actions, "app-update": app_updates}.get(kind, {}).get(key)
     if unit:
+        if kind == "action" and key in ("usb-eject", "usb-scrub"):
+            jobs = [actions["usb-eject"], actions["usb-scrub"]]
+            if any(unit_busy(state) for state in units_status(jobs).values()):
+                return 409, {"error": "Another USB operation is running."}
+            if ejected_disks():
+                return 409, {"error": "The USB mirror is already ejected."}
         if kind in ("app-control", "app-update"):
             controls = set(app_controls[name].values())
             jobs = controls | ({app_updates[name]} if name in app_updates else set())

@@ -123,16 +123,8 @@ TimeoutSec=10s
 DirectoryMode=0755
 """, 0o644)
     if storage.get("usb_uuid"):
-        unit = mount_unit("usb")
-        write(units, "home-stack-usb-scrub.service", f"""[Unit]
-Description=Check and scrub the USB mirror
-Requires={unit}
-After={unit}
-[Service]
-Type=oneshot
-ExecStart=btrfs scrub start -B {POOL_ROOT / 'usb'}
-TimeoutStartSec=infinity
-""", 0o644)
+        for name, unit in runtime_bundle.USB_UNITS.items():
+            write(units, name, unit, 0o644)
         write(units, "home-stack-usb-scrub.timer",
               timer("home-stack-usb-scrub", "monthly", 3600), 0o644)
 

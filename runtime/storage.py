@@ -1,9 +1,18 @@
 """Named host filesystems used for bulk app data."""
+from contextlib import contextmanager
+import fcntl
+import json
+import os
 from pathlib import Path
 import re
 import subprocess
 
 POOL_ROOT = Path("/srv/bulk")
+USB_EJECTED = Path(os.sep, "run", "home-stack-usb-ejected.json")
+USB_LOCK = USB_EJECTED.with_name("home-stack-usb.lock")
+SYS_BTRFS = Path(os.sep, "sys", "fs", "btrfs")
+SYS_DISKS = Path(os.sep, "sys", "block")
+BY_UUID = Path(os.sep, "dev", "disk", "by-uuid")
 POOL_UUID_KEYS = {"nvme": "nvme_uuid", "usb": "usb_uuid"}
 UUID_RE = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 JMS_DEVICE = re.compile(r"by-(?:id|path)/[A-Za-z0-9][A-Za-z0-9_.:+-]{0,254}")
@@ -32,6 +41,24 @@ def jms56x_probes(value):
             raise ValueError("storage.smart_jms56x contains a duplicate device and slot")
         probes.append((device, slot))
     return probes
+
+
+@contextmanager
+def usb_access(*, eject=False):
+    # A scrub can run for hours. Keep it and SMART probes independent of app maintenance.
+    with USB_LOCK.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB if eject else fcntl.LOCK_SH)
+        except BlockingIOError:
+            raise StorageUnavailable("A scrub or drive check is running. Retry eject when it finishes.") from None
+        yield
+
+
+def ejected_disks():
+    try:
+        return json.loads(USB_EJECTED.read_text())
+    except FileNotFoundError:
+        return {}
 
 
 def mount_unit(pool):
@@ -71,8 +98,45 @@ class Storage:
             raise StorageUnavailable(f"Bulk pool {pool} is unavailable or has the wrong filesystem") from None
         return root
 
+    def usb_disks(self):
+        # Resolve partitions to their parent disks. Device names can be reused
+        # even when an entire unplug/replug happens between recovery runs.
+        fs = SYS_BTRFS / self.identities["usb"]
+        (fs / "allocation").stat()
+        disks = {}
+        for member in (fs / "devices").iterdir():
+            disk = member.resolve(strict=True)
+            if (disk / "partition").exists():
+                disk = disk.parent
+            disks[disk.name] = int((disk / "diskseq").read_text())
+        if len(disks) != 2:
+            raise StorageUnavailable("Could not identify both USB disks")
+        return disks
+
+    def usb_mounted(self):
+        # This Btrfs directory survives while another mount or namespace
+        # still holds the filesystem, even after the host mount goes away.
+        try:
+            (SYS_BTRFS / self.identities["usb"] / "allocation").stat()
+            return True
+        except FileNotFoundError:
+            return False
+
+    def usb_state(self):
+        if "usb" not in self.identities or not (disks := ejected_disks()):
+            return None
+        for name, sequence in disks.items():
+            try:
+                if int((SYS_DISKS / name / "diskseq").read_text()) == sequence:
+                    return "ejected"
+            except FileNotFoundError:
+                continue
+        return "reconnecting" if (BY_UUID / self.identities["usb"]).exists() else "disconnected"
+
     def prepare(self, pool, start):
-        if start and Path("/dev/disk/by-uuid", self.identities[pool]).exists():
+        if pool == "usb" and USB_EJECTED.exists():
+            raise StorageUnavailable("USB mirror is ejected")
+        if start and (BY_UUID / self.identities[pool]).exists():
             try:
                 self.command("systemctl", "start", mount_unit(pool), timeout=15)
             except (OSError, RuntimeError, subprocess.TimeoutExpired):
